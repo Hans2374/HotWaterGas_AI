@@ -24,12 +24,21 @@ What this module does
   system requirements. macOS and Linux requirements are never included.
 * Emits **warnings** for the conditions an admin needs to know about:
   a truncated source, an insufficient source, a translation that came
-  out below the target range. Every warning is a statement about a
-  well-defined thing: the truncation warnings describe the **input**,
+  out below the target range, a translation that does not look
+  sufficiently Vietnamese, and a translation that shows mechanical
+  repetition. Every warning is a statement about a well-defined thing:
+  the truncation warnings describe the **input**,
   ``source_insufficient`` describes the **source**, and
-  ``translation_below_target`` describes the **output**.
+  ``translation_below_target``, ``output_language_unverified`` and
+  ``output_repetition_detected`` describe the **output**.
 * Measures the translated text on the server. The model's own word
   count is discarded.
+
+The two output-quality checks are **advisory**. They measure a
+mechanical signal — the share of Vietnamese diacritics, and the share of
+near-duplicate or copied content — and they report it. They never
+reject, rewrite, truncate or discard the generated text, and they never
+claim that the translation is factually accurate.
 
 What this module deliberately does NOT do
 ----------------------------------------
@@ -66,6 +75,7 @@ from app.errors import (
     ProviderError,
     RequestTooLargeError,
     SteamIdentityMismatchError,
+    SteamNoDescriptionError,
     SteamNotFoundError,
     SteamRetrievalError,
 )
@@ -101,7 +111,12 @@ from app.schemas.description import (
     DescriptionWarning,
 )
 from app.services.prompts import build_prompts
-from app.validators.output import count_words
+from app.validators.output import (
+    LANGUAGE_DIACRITIC_THRESHOLD,
+    assess_language,
+    assess_repetition,
+    count_words,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -110,7 +125,11 @@ logger = logging.getLogger(__name__)
 #: Version of the prompt template. Bump it whenever the prompt text
 #: changes so a stored translation can be traced back to the prompt that
 #: produced it.
-PROMPT_VERSION = "v3.1"
+#:
+#: ``v3.2`` — the product name was removed from the user prompt, so the
+#: model receives the selected description text and the task
+#: instructions only. The product title identity check is unchanged.
+PROMPT_VERSION = "v3.2"
 
 #: The JSON Schema sent to the provider. The provider receives exactly
 #: this document, so it doubles as the contract the model is held to.
@@ -259,9 +278,15 @@ class DescriptionTranslationService:
             # empty description would be worse than saying so. This is a
             # controlled HTTP error, not a warning-bearing success, so
             # no warning code describes it.
-            raise SteamRetrievalError(
+            #
+            # The condition is **permanent**: Steam answered, the App ID
+            # resolved and the identity check passed, but the app
+            # publishes no description to translate. Retrying cannot
+            # change that, so it carries its own public code
+            # (``steam_no_description``) rather than sharing the
+            # transient ``steam_unavailable`` code.
+            raise SteamNoDescriptionError(
                 "The Steam app did not publish a translatable description.",
-                outcome="no_description",
             )
 
         # The sufficiency assessment is made on the **source**, before
@@ -273,8 +298,17 @@ class DescriptionTranslationService:
         warnings.extend(_source_warnings(selection, sufficiency))
 
         # ── Prompt ────────────────────────────────────────────────────
+        #
+        # The prompt receives the selected description text and the task
+        # instructions, and nothing else. The product name is
+        # deliberately NOT passed: it was used above for the Steam
+        # title-identity check, which happens outside the model, and
+        # handing it to the prompt builder as well would give the model
+        # a structured product field that the translation does not need.
+        # The same holds for the App ID, the release date, the platform
+        # list and the system requirements: they are deterministic facts
+        # carried on the response, never model input.
         system_prompt, user_prompt = build_prompts(
-            product_name=request.product_name,
             selection=selection,
             min_target_words=self._settings.min_target_words,
             max_target_words=self._settings.max_target_words,
@@ -357,6 +391,21 @@ class DescriptionTranslationService:
                     field_path="description",
                 )
             )
+
+        # ── Deterministic output-quality assessment ──────────────────
+        #
+        # Two advisory checks on the **text the model returned**:
+        # whether it looks Vietnamese, and whether it is mechanically
+        # padded. Both are statements about the output, and they are
+        # kept apart from the source-sufficiency warnings above.
+        #
+        # They are **advisory only**. The text is never modified,
+        # shortened or rejected on their account: the description is
+        # delivered exactly as the model returned it, and the warning
+        # is the only thing that changes. A detector failure must not
+        # cost the caller an otherwise valid draft, so the whole block
+        # is shielded.
+        warnings.extend(_output_quality_warnings(text, selection.source_text))
 
         # ── Deterministic Steam facts ─────────────────────────────────
         release_date = ReleaseDate()
@@ -511,6 +560,92 @@ def _source_warnings(
                 field_path="description_source",
             )
         )
+    return warnings
+
+
+def _output_quality_warnings(
+    text: str,
+    source_text: str,
+) -> List[DescriptionWarning]:
+    """Return the advisory warnings the translated text produced.
+
+    Both checks are **advisory**. They never reject, modify, truncate or
+    discard the generated text: the description is delivered exactly as
+    the model returned it, and these warnings are the only thing that
+    changes.
+
+    Neither check says anything about factual accuracy. A description can
+    pass both and still be a poor translation; a description can fail one
+    and still be perfectly good. They are mechanical signals for an
+    administrator, not a verdict.
+
+    The whole block is shielded. A detector that raises on an unexpected
+    input must not cost the caller an otherwise valid draft, so a
+    failure is logged and the checks simply stay silent.
+    """
+
+    warnings: List[DescriptionWarning] = []
+
+    try:
+        language = assess_language(text)
+    except Exception as exc:  # noqa: BLE001
+        # A detector failure is never the caller's problem: the
+        # description is still valid and is still delivered.
+        logger.warning(
+            "output_language_assessment_failed error_type=%s",
+            type(exc).__name__,
+        )
+        language = None
+
+    if language is not None and language.sufficient and not language.is_vietnamese:
+        warnings.append(
+            DescriptionWarning(
+                code="output_language_unverified",
+                severity="warning",
+                message=(
+                    f"Only {language.diacritic_ratio:.0%} of the "
+                    f"{language.token_count} words in the translation carry a "
+                    "Vietnamese diacritic, below the "
+                    f"{LANGUAGE_DIACRITIC_THRESHOLD:.0%} threshold this "
+                    "heuristic expects from Vietnamese prose. The text may "
+                    "be untranslated or only partly translated. It was "
+                    "delivered unchanged and was not rejected; a "
+                    "deterministic check of diacritics cannot confirm "
+                    "anything about the translation's accuracy."
+                ),
+                field_path="description",
+            )
+        )
+
+    try:
+        repetition = assess_repetition(text, source_text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "output_repetition_assessment_failed error_type=%s",
+            type(exc).__name__,
+        )
+        repetition = None
+
+    if repetition is not None and repetition.is_repetitive:
+        warnings.append(
+            DescriptionWarning(
+                code="output_repetition_detected",
+                severity="warning",
+                message=(
+                    f"The translation shows mechanical repetition "
+                    f"({repetition.reason}): "
+                    f"{repetition.near_duplicate_mass:.0%} of its tokens sit "
+                    "in near-duplicate sentences, "
+                    f"{repetition.repeated_ngram_ratio:.0%} of its 4-grams are "
+                    f"repeated, and {repetition.copied_mass:.0%} of its tokens "
+                    "are copied from the English source. The text was "
+                    "delivered unchanged and was not rejected; please "
+                    "review it before publishing."
+                ),
+                field_path="description",
+            )
+        )
+
     return warnings
 
 

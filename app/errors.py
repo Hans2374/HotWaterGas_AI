@@ -214,6 +214,30 @@ class SteamNotFoundError(HotWaterGasAIError):
         self.outcome = outcome
 
 
+class SteamNoDescriptionError(HotWaterGasAIError):
+    """The Steam app resolves, but publishes no usable description.
+
+    This is a **permanent** condition, not a transport failure. The
+    Steam store answered, the App ID resolved to a real app, and the
+    identity check passed — the app simply has no description text to
+    translate. Retrying cannot change that: the description is either
+    published by Steam or it is not.
+
+    It therefore carries its **own** public code, ``steam_no_description``,
+    distinct from ``steam_unavailable``. Sharing that code with the
+    genuinely transient Steam failures would make this condition
+    indistinguishable from them, and a caller could not tell "Steam is
+    having a bad day" apart from "this game has nothing to translate".
+    """
+
+    http_status = 502
+    public_code = "steam_no_description"
+
+    def __init__(self, message: str = "", *, outcome: str = "no_description") -> None:
+        super().__init__(message or self.__class__.__name__)
+        self.outcome = outcome
+
+
 class SteamIdentityMismatchError(HotWaterGasAIError):
     """The retrieved game title does not match the supplied product name.
 

@@ -85,6 +85,10 @@ _GENERIC_MESSAGES: dict[str, str] = {
     "invalid_request": "The request payload is invalid.",
     "service_not_initialised": "The generation service is not initialised.",
     "steam_unavailable": "Steam metadata could not be retrieved.",
+    "steam_no_description": (
+        "This Steam app does not publish a description that can be "
+        "translated."
+    ),
     "steam_not_found": "The Steam App ID does not identify a retrievable app.",
     "steam_identity_mismatch": (
         "The Steam App ID refers to a different game than the supplied "

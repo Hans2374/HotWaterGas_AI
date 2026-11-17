@@ -142,7 +142,11 @@ LEGACY_PATH = "/generate-v3"
         413: {"model": ErrorResponse, "description": "The request or the assembled provider input exceeds the configured size limit."},
         422: {"model": ErrorResponse, "description": "Request payload is invalid."},
         500: {"model": ErrorResponse, "description": "Server-side misconfiguration."},
-        502: {"model": ErrorResponse, "description": "Upstream provider is unavailable or rejected the request."},
+        502: {"model": ErrorResponse, "description": (
+            "Upstream provider is unavailable or rejected the request, or "
+            "Steam published no description to translate (the "
+            "'steam_no_description' code)."
+        )},
         503: {"model": ErrorResponse, "description": "AI generation is disabled or not fully configured."},
         504: {"model": ErrorResponse, "description": "Upstream provider timed out."},
     },

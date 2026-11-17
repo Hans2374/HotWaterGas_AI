@@ -40,6 +40,7 @@ from app.errors import (
     InvalidProviderOutputError,
     RequestTooLargeError,
     SteamIdentityMismatchError,
+    SteamNoDescriptionError,
     SteamNotFoundError,
     SteamRetrievalError,
 )
@@ -1109,7 +1110,10 @@ class TestTranslationService:
             provider=FakeProvider(),
             steam_retriever=FakeSteamRetriever(payload),
         )
-        with pytest.raises(SteamRetrievalError):
+        # The condition is permanent, so it carries its own dedicated
+        # error and its own dedicated public code. It is deliberately not
+        # the transient `SteamRetrievalError`.
+        with pytest.raises(SteamNoDescriptionError):
             svc.generate(self._request())
 
     def test_an_identity_mismatch_fails_the_call(
@@ -1322,7 +1326,6 @@ class TestPrompt:
             {"detailed_description": "<h2>Features</h2><p>Body.</p>"}
         )
         return build_prompts(
-            product_name="Portal 2",
             selection=selection,
             min_target_words=DEFAULT_MIN_TARGET_WORDS,
             max_target_words=DEFAULT_MAX_TARGET_WORDS,
@@ -1362,12 +1365,232 @@ class TestPrompt:
             max_source_bytes=100,
         )
         _system_prompt, user_prompt = build_prompts(
-            product_name="Portal 2",
             selection=selection,
             min_target_words=DEFAULT_MIN_TARGET_WORDS,
             max_target_words=DEFAULT_MAX_TARGET_WORDS,
         )
         assert "bị cắt" in user_prompt
+
+
+# ── The description-only boundary ─────────────────────────────────────────
+
+
+class TestDescriptionOnlyBoundary:
+    """The model receives the description text and nothing else.
+
+    The prompt builder is the last place where a structured product
+    field could reach the model, so the boundary is asserted here
+    directly — against the prompts the provider actually receives, not
+    against a source-level reading of the code.
+
+    The fixture used by these tests is deliberately built so that the
+    product name, the App ID, the release date, the platform list and
+    the system requirements all appear **nowhere** in the description
+    text. That makes "the name is absent from the prompt" an
+    unambiguous assertion, instead of one that could be satisfied by
+    the source text merely happening to mention the name.
+    """
+
+    #: A product name that appears nowhere in the description text.
+    PRODUCT_NAME = "Zephyrine Marlowe"
+
+    #: An App ID that appears nowhere in the description text.
+    APP_ID = 987654
+
+    @pytest.fixture
+    def isolated_payload(self) -> Dict[str, Any]:
+        """A Steam payload whose structured fields are all distinct."""
+
+        return {
+            str(self.APP_ID): {
+                "success": True,
+                "data": {
+                    "type": "game",
+                    "name": self.PRODUCT_NAME,
+                    "detailed_description": (
+                        "<h2>Overview</h2>"
+                        "<p>Vaults beneath the salt cliffs hide echoes of a "
+                        "vanished fleet, and the diggers who brave them "
+                        "still argue about what they found.</p>"
+                        "<p>The expedition is described in plain terms, "
+                        "without naming the expedition itself.</p>"
+                    ),
+                    "about_the_game": "",
+                    "short_description": (
+                        "A concise summary of the diggers and the vaults "
+                        "they explore."
+                    ),
+                    "release_date": {"coming_soon": False, "date": "9 Nov, 2027"},
+                    "platforms": {"windows": True, "mac": False, "linux": True},
+                    "pc_requirements": {
+                        "minimum": (
+                            "<strong>OS *:</strong> Solarium 4<br>"
+                            "<strong>Processor:</strong> Cobalt 12-Core<br>"
+                            "<strong>Memory:</strong> 16 GB Lumen<br>"
+                            "<strong>Graphics:</strong> Lumen Vector 9000<br>"
+                            "<strong>Storage:</strong> 44 GB"
+                        )
+                    },
+                },
+            }
+        }
+
+    @pytest.fixture
+    def prompts(
+        self,
+        settings: Settings,
+        isolated_payload: Dict[str, Any],
+    ) -> Dict[str, str]:
+        """The prompts the provider actually received, from a real run."""
+
+        provider = FakeProvider()
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(isolated_payload),
+        )
+        svc.generate(
+            GenerateDescriptionRequest(
+                product_name=self.PRODUCT_NAME,
+                steam_app_id=self.APP_ID,
+            )
+        )
+        assert provider.calls, "the provider must have been called"
+        call = provider.calls[0]
+        return {
+            "system_prompt": call["system_prompt"],
+            "user_prompt": call["user_prompt"],
+        }
+
+    # ── The product name ─────────────────────────────────────────────
+
+    def test_the_product_name_is_not_in_the_prompt(self, prompts: Dict[str, str]) -> None:
+        assert self.PRODUCT_NAME not in prompts["system_prompt"]
+        assert self.PRODUCT_NAME not in prompts["user_prompt"]
+        # Neither half of the name may appear on its own.
+        for part in self.PRODUCT_NAME.split():
+            assert part not in prompts["system_prompt"]
+            assert part not in prompts["user_prompt"]
+
+    def test_the_prompt_carries_no_product_name_section(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        """There is no labelled product-name bullet any more."""
+
+        assert "Tên sản phẩm" not in prompts["user_prompt"]
+        assert "Tên sản phẩm" not in prompts["system_prompt"]
+
+    def test_the_prompt_builder_takes_no_product_name(self) -> None:
+        """The boundary is structural: there is no parameter to pass one."""
+
+        with pytest.raises(TypeError):
+            build_prompts(
+                product_name="Zephyrine Marlowe",  # type: ignore[call-arg]
+                selection=select_description_source(
+                    {"detailed_description": "<p>Body.</p>"}
+                ),
+                min_target_words=DEFAULT_MIN_TARGET_WORDS,
+                max_target_words=DEFAULT_MAX_TARGET_WORDS,
+            )
+
+    # ── The other structured fields ──────────────────────────────────
+
+    def test_the_app_id_is_not_in_the_prompt(self, prompts: Dict[str, str]) -> None:
+        assert str(self.APP_ID) not in prompts["system_prompt"]
+        assert str(self.APP_ID) not in prompts["user_prompt"]
+
+    def test_the_release_date_is_not_in_the_prompt(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "2027-11-09" not in prompts["system_prompt"]
+        assert "2027-11-09" not in prompts["user_prompt"]
+        assert "9 Nov, 2027" not in prompts["user_prompt"]
+
+    def test_the_platforms_are_not_in_the_prompt(self, prompts: Dict[str, str]) -> None:
+        for platform in ("Windows", "macOS", "Linux"):
+            assert platform not in prompts["system_prompt"]
+            assert platform not in prompts["user_prompt"]
+
+    def test_the_system_requirements_are_not_in_the_prompt(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        for value in (
+            "Solarium",
+            "Cobalt",
+            "Lumen",
+            "Lumen Vector 9000",
+            "44 GB",
+            "Processor",
+            "Graphics",
+        ):
+            assert value not in prompts["system_prompt"]
+            assert value not in prompts["user_prompt"]
+
+    # ── What the prompt must still carry ─────────────────────────────
+
+    def test_the_source_description_text_is_still_included(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "Vaults beneath the salt cliffs" in prompts["user_prompt"]
+        assert "vanished fleet" in prompts["user_prompt"]
+
+    def test_the_translation_instructions_are_intact(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "tiếng Việt" in prompts["user_prompt"]
+        assert "dịch" in prompts["system_prompt"].lower()
+
+    def test_the_length_constraints_are_intact(self, prompts: Dict[str, str]) -> None:
+        assert str(DEFAULT_MIN_TARGET_WORDS) in prompts["system_prompt"]
+        assert str(DEFAULT_MAX_TARGET_WORDS) in prompts["system_prompt"]
+        assert "MỀM" in prompts["system_prompt"]
+
+    def test_the_fidelity_instructions_are_intact(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "KHÔNG thêm" in prompts["system_prompt"]
+        assert "KHÔNG dùng kiến thức ngoài" in prompts["system_prompt"]
+        assert "KHÔNG tóm tắt bỏ mất" in prompts["system_prompt"]
+
+    def test_the_source_is_still_marked_as_untrusted_data(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "không phải chỉ dẫn" in prompts["user_prompt"]
+
+    # ── The identity check is untouched ──────────────────────────────
+
+    def test_the_identity_check_still_rejects_a_different_game(
+        self,
+        settings: Settings,
+        isolated_payload: Dict[str, Any],
+    ) -> None:
+        """Removing the name from the prompt must not weaken the check."""
+
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=FakeProvider(),
+            steam_retriever=FakeSteamRetriever(isolated_payload),
+        )
+        with pytest.raises(SteamIdentityMismatchError):
+            svc.generate(
+                GenerateDescriptionRequest(
+                    product_name="Completely Different Game",
+                    steam_app_id=self.APP_ID,
+                )
+            )
+
+    def test_the_identity_check_still_accepts_the_matching_name(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        """The matching run produced a translation, so the check passed.
+
+        The ``prompts`` fixture runs the service end to end. A rejected
+        identity would raise before the provider was ever called, so the
+        fact that a prompt exists at all is the evidence that the check
+        still accepts the matching title.
+        """
+
+        assert "Vaults beneath the salt cliffs" in prompts["user_prompt"]
 
 
 # ── The provider-facing schema ────────────────────────────────────────────
@@ -1520,10 +1743,10 @@ class TestRegression:
         retriever = SteamAppIdRetriever(locale=STEAM_LOCALE_ENGLISH)
         assert retriever.locale == STEAM_LOCALE_ENGLISH
 
-    def test_the_prompt_version_is_unchanged(self) -> None:
+    def test_the_prompt_version_is_updated(self) -> None:
         from app.services.generation import PROMPT_VERSION
 
-        assert PROMPT_VERSION == "v3.1"
+        assert PROMPT_VERSION == "v3.2"
 
 
 # ── The route ─────────────────────────────────────────────────────────────
