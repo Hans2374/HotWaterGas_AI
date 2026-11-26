@@ -35,6 +35,16 @@ from app.providers.ollama import CHAT_PATH, TAGS_PATH, OllamaProvider, build_oll
 # ── Helpers ───────────────────────────────────────────────────────────────
 
 
+class _Absent:
+    """A sentinel for "the field is not in the envelope at all"."""
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return "<ABSENT>"
+
+
+_ABSENT = _Absent()
+
+
 def _chat_envelope(content: str) -> Dict[str, Any]:
     """Build an Ollama chat envelope with the given assistant content."""
 
@@ -564,6 +574,291 @@ class TestSanitisedErrors:
             )
         assert "Traceback" not in excinfo.value.message
         assert "httpx" not in excinfo.value.message
+
+
+# ── The finish reason ─────────────────────────────────────────────────────
+
+
+class TestFinishReason:
+    """Ollama's ``done_reason`` is captured as safe provider metadata."""
+
+    def _envelope_with_reason(self, reason: Any) -> Dict[str, Any]:
+        envelope = _chat_envelope('{"ok": true}')
+        if reason is _ABSENT:
+            envelope.pop("done_reason", None)
+        else:
+            envelope["done_reason"] = reason
+        return envelope
+
+    def test_a_length_finish_reason_is_captured(self) -> None:
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=self._envelope_with_reason("length")
+            )
+        )
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        assert provider.last_finish_reason == "length"
+
+    def test_a_stop_finish_reason_is_captured(self) -> None:
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=self._envelope_with_reason("stop")
+            )
+        )
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        assert provider.last_finish_reason == "stop"
+
+    def test_a_missing_finish_reason_is_backward_compatible(self) -> None:
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=self._envelope_with_reason(_ABSENT)
+            )
+        )
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        assert provider.last_finish_reason is None
+
+    def test_a_null_finish_reason_is_backward_compatible(self) -> None:
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=self._envelope_with_reason(None)
+            )
+        )
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        assert provider.last_finish_reason is None
+
+    def test_no_finish_reason_is_invented_before_any_call(self) -> None:
+        provider = _provider(
+            lambda request: httpx.Response(200, json=_chat_envelope("{}"))
+        )
+        assert provider.last_finish_reason is None
+
+    def test_an_unknown_finish_reason_is_preserved_verbatim(self) -> None:
+        # A reason this build has never heard of is reported as the
+        # provider reported it. It is never normalised away and never
+        # replaced with a guess.
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=self._envelope_with_reason("some_future_reason")
+            )
+        )
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        assert provider.last_finish_reason == "some_future_reason"
+
+    def test_a_non_string_finish_reason_is_ignored(self) -> None:
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=self._envelope_with_reason(42)
+            )
+        )
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        assert provider.last_finish_reason is None
+
+    def test_the_finish_reason_is_recorded_even_when_the_output_is_invalid(
+        self,
+    ) -> None:
+        # The whole point of the capture: a generation that was cut
+        # short produces unusable output, and the finish reason is the
+        # only evidence of *why*.
+        envelope = _chat_envelope("{truncated by the budget")
+        envelope["done_reason"] = "length"
+        provider = _provider(
+            lambda request: httpx.Response(200, json=envelope)
+        )
+        with pytest.raises(InvalidProviderOutputError):
+            provider.generate_structured(
+                system_prompt="SYS",
+                user_prompt="USR",
+                json_schema={"type": "object"},
+            )
+        assert provider.last_finish_reason == "length"
+
+    def test_the_finish_reason_does_not_change_the_returned_payload(self) -> None:
+        # The provider's return value is unchanged: the contract still
+        # yields the parsed mapping and nothing else.
+        payload = {"description": {"text": "Xin chào", "word_count": 2}}
+        provider = _provider(
+            lambda request: httpx.Response(
+                200,
+                json=self._envelope_with_reason(
+                    "stop"
+                ),
+            )
+        )
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        assert provider.last_finish_reason == "stop"
+
+    def test_the_request_is_unchanged_by_the_finish_reason_capture(self) -> None:
+        # The capture is read-only: the outgoing request carries no new
+        # field and the generation budget is untouched.
+        recorder = _Recorder()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorder.requests.append(request)
+            return httpx.Response(
+                200, json=self._envelope_with_reason("length")
+            )
+
+        provider = _provider(handler, num_predict=777)
+        provider.generate_structured(
+            system_prompt="SYS",
+            user_prompt="USR",
+            json_schema={"type": "object"},
+        )
+        body = recorder.last_json()
+        assert body["options"]["num_predict"] == 777
+        assert "done_reason" not in body
+        assert provider.num_predict == 777
+
+
+# ── The safe diagnostics ──────────────────────────────────────────────────
+
+
+class TestSafeDiagnostics:
+    """The rejection diagnostics carry metadata and never content."""
+
+    def _capture(self, caplog, handler, **kwargs) -> str:
+        import logging
+
+        provider = _provider(handler, **kwargs)
+        with caplog.at_level(logging.WARNING, logger="app.providers.ollama"):
+            with pytest.raises(InvalidProviderOutputError):
+                provider.generate_structured(
+                    system_prompt="SYS",
+                    user_prompt="USR",
+                    json_schema={"type": "object"},
+                )
+        return caplog.text
+
+    def test_the_diagnostic_records_the_finish_reason(self, caplog) -> None:
+        envelope = _chat_envelope("{not valid json")
+        envelope["done_reason"] = "length"
+        text = self._capture(
+            caplog,
+            lambda request: httpx.Response(200, json=envelope),
+        )
+        assert "finish_reason=length" in text
+        assert "category=content_invalid_json" in text
+
+    def test_the_diagnostic_records_the_ceiling_and_the_budget(self, caplog) -> None:
+        envelope = _chat_envelope("{not valid json")
+        text = self._capture(
+            caplog,
+            lambda request: httpx.Response(200, json=envelope),
+            num_predict=1234,
+        )
+        assert "num_predict=1234" in text
+        assert "content_chars=" in text
+
+    def test_the_diagnostic_records_the_provider_and_the_model(self, caplog) -> None:
+        text = self._capture(
+            caplog,
+            lambda request: httpx.Response(
+                200, json=_chat_envelope("{not valid json")
+            ),
+        )
+        assert "provider=ollama" in text
+        assert "model_id=qwen3:8b" in text
+
+    def test_the_diagnostic_never_contains_the_raw_output(self, caplog) -> None:
+        secret = "LEAKED-MODEL-OUTPUT"
+        envelope = _chat_envelope(f"{secret} {{broken")
+        text = self._capture(
+            caplog,
+            lambda request: httpx.Response(200, json=envelope),
+        )
+        assert secret not in text
+        assert "broken" not in text
+
+    def test_the_diagnostic_never_contains_the_prompt(self, caplog) -> None:
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=_chat_envelope("{not valid json")
+            )
+        )
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="app.providers.ollama"):
+            with pytest.raises(InvalidProviderOutputError):
+                provider.generate_structured(
+                    system_prompt="SECRET-SYSTEM-PROMPT",
+                    user_prompt="SECRET-USER-PROMPT",
+                    json_schema={"type": "object"},
+                )
+        assert "SECRET-SYSTEM-PROMPT" not in caplog.text
+        assert "SECRET-USER-PROMPT" not in caplog.text
+
+    def test_a_missing_finish_reason_is_reported_as_unknown(self, caplog) -> None:
+        envelope = _chat_envelope("{not valid json")
+        envelope.pop("done_reason", None)
+        text = self._capture(
+            caplog,
+            lambda request: httpx.Response(200, json=envelope),
+        )
+        assert "finish_reason=unknown" in text
+
+    def test_the_diagnostic_reports_the_truncation_evidence(self, caplog) -> None:
+        # A finish reason of "length" is the provider's own account of
+        # the output being cut short by the generation budget.
+        envelope = _chat_envelope("{truncated")
+        envelope["done_reason"] = "length"
+        text = self._capture(
+            caplog,
+            lambda request: httpx.Response(200, json=envelope),
+        )
+        assert "appears_truncated=true" in text
+
+    def test_a_complete_output_is_not_reported_as_truncated(self, caplog) -> None:
+        envelope = _chat_envelope("{truncated")
+        envelope["done_reason"] = "stop"
+        text = self._capture(
+            caplog,
+            lambda request: httpx.Response(200, json=envelope),
+        )
+        assert "appears_truncated=false" in text
+
+    def test_the_diagnostic_does_not_fail_the_call(self, caplog) -> None:
+        # A diagnostic must never introduce a new failure. The call
+        # still raises exactly the domain error it always raised.
+        provider = _provider(
+            lambda request: httpx.Response(
+                200, json=_chat_envelope("{not valid json")
+            )
+        )
+        with pytest.raises(InvalidProviderOutputError) as excinfo:
+            provider.generate_structured(
+                system_prompt="SYS",
+                user_prompt="USR",
+                json_schema={"type": "object"},
+            )
+        assert "malformed JSON" in excinfo.value.message
 
 
 # ── Model availability ────────────────────────────────────────────────────

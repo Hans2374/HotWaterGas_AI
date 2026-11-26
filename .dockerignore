@@ -1,0 +1,148 @@
+# =============================================================================
+# Docker build-context exclusions — HotWaterGas AI Service
+# =============================================================================
+# Everything listed here is excluded from the build context so that it
+# is never sent to the Docker daemon and never ends up in an image
+# layer.
+#
+# Two rules govern this file:
+#
+#   1. Nothing the image needs may be excluded. The image needs
+#      `requirements.lock.txt` and the `app/` package, and nothing
+#      else.
+#   2. Nothing secret may ever enter the build context. The `.env`
+#      rules below are the security-relevant ones.
+# =============================================================================
+
+
+# ── Secrets and local configuration ───────────────────────────────────────
+#
+# `.env` files hold the internal service token and provider settings.
+# They must never be sent to the daemon, let alone copied into an
+# image layer.
+#
+# `.env*` matches `.env`, `.env.example`, `.env.local`, `.env.production`
+# and every other variant. There is deliberately **no** negation rule:
+# a `!` pattern re-includes rather than excludes, so adding one would
+# put the template back into the context. `.env.example` is a committed
+# file of placeholders, but it is not needed by the build, and
+# excluding it removes any chance of a real `.env` being pulled back in
+# by a near-miss pattern.
+.env*
+*.env
+
+# Any stray secret-bearing file that someone drops into the directory.
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.cer
+*.jks
+secrets/
+secret/
+credentials/
+
+# ── Version control metadata ──────────────────────────────────────────────
+.git
+.gitignore
+.gitattributes
+.github
+
+# ── Virtual environments ───────────────────────────────────────────────────
+# A local virtual environment is large, is platform-specific, and would
+# shadow the container's own dependency tree.
+.venv
+venv
+env
+ENV
+.venv*/
+venv*/
+
+# ── Python caches and compiled artefacts ──────────────────────────────────
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+*.egg-info
+.eggs
+build
+dist
+wheels
+pip-wheel-metadata
+
+# ── Test artefacts ────────────────────────────────────────────────────────
+# The image carries no test suite: the runtime image installs only the
+# locked runtime dependencies, and the tests are not part of it.
+tests
+pytest.ini
+.pytest_cache
+.coverage
+.coverage.*
+htmlcov
+.tox
+.mypy_cache
+.ruff_cache
+.cache
+nosetests.xml
+
+# ── Tooling and authoring scripts ─────────────────────────────────────────
+# The lock generator is an authoring tool, not a runtime dependency.
+tools
+
+# ── IDE and editor metadata ───────────────────────────────────────────────
+.idea
+.vscode
+.vs
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+.editorconfig
+
+# ── Logs and temporary files ──────────────────────────────────────────────
+*.log
+logs
+tmp
+temp
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ── Local model weights and large artefacts ───────────────────────────────
+# The inference provider and its weights are an external dependency.
+# They must never be copied into the application image.
+models
+model
+*.gguf
+*.gguf-*
+*.safetensors
+*.onnx
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.parquet
+*.msgpack
+*.npz
+
+# ── Reports and unrelated project artefacts ───────────────────────────────
+# Documentation and reports live outside this directory, but the rules
+# are kept so a stray file cannot bloat the context.
+markdown_files
+*.md
+!README.md
+
+# ── Container and CI files ────────────────────────────────────────────────
+# The Dockerfile is read by the daemon, not by the build, and it is
+# already excluded from the context by Docker itself.
+Dockerfile
+Dockerfile.*
+.dockerignore
+docker-compose*.yml
+docker-compose*.yaml
+.gitlab-ci.yml

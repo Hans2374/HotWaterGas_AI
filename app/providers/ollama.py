@@ -63,7 +63,7 @@ class OllamaProvider:
         request_timeout_seconds: int,
         connect_timeout_seconds: int = 5,
         tags_timeout_seconds: int = 10,
-        num_predict: int = 2048,
+        num_predict: int = 4096,
         temperature: float = 0.2,
         client: Optional[httpx.Client] = None,
     ) -> None:
@@ -111,6 +111,21 @@ class OllamaProvider:
         # without a restart.
         self._known_models: Optional[set[str]] = None
 
+        # The finish reason reported by the most recent call.
+        #
+        # The finish reason is Ollama's own account of *why* it stopped
+        # generating: ``"stop"`` when the model finished naturally and
+        # ``"length"`` when it was cut off by the generation budget
+        # (``num_predict``). It is the only signal that distinguishes
+        # "the model finished" from "the model was truncated", and it
+        # is therefore safe provider metadata: a short enum value, not
+        # content.
+        #
+        # It is recorded on the provider rather than returned, so the
+        # ``StructuredProvider`` contract — and therefore every other
+        # provider — is unchanged.
+        self._last_finish_reason: Optional[str] = None
+
     # ── Public API ─────────────────────────────────────────────────────
 
     @property
@@ -122,6 +137,22 @@ class OllamaProvider:
     def base_url(self) -> str:
         """The configured base URL. Never includes credentials."""
         return self._base_url
+
+    @property
+    def last_finish_reason(self) -> Optional[str]:
+        """The finish reason reported by the most recent chat call.
+
+        ``None`` when no call has been made, or when the provider's
+        response carried no ``done_reason`` field. A finish reason is
+        never invented: a response without the field yields ``None``,
+        exactly as before this field was read.
+        """
+        return self._last_finish_reason
+
+    @property
+    def num_predict(self) -> int:
+        """The configured generation budget for a single call."""
+        return self._num_predict
 
     def available_models(self) -> List[str]:
         """Return the model ids the local server reports.
@@ -255,7 +286,42 @@ class OllamaProvider:
                 "The local Ollama server returned an unreadable response."
             ) from exc
 
+        # The finish reason is read from the envelope **before** the
+        # payload is extracted, so it is recorded even when the payload
+        # turns out to be unusable. That is precisely the case it
+        # matters in: a generation that was cut short by the generation
+        # budget is reported as ``"length"``, and that fact is what
+        # distinguishes a truncated answer from a malformed one.
+        #
+        # The value is Ollama's own enum-like string. It is copied
+        # verbatim, and it is never derived, guessed or defaulted: a
+        # response that carries no ``done_reason`` yields ``None``,
+        # exactly as before this field was read.
+        self._last_finish_reason = self._read_finish_reason(envelope)
+
         return self._extract_payload(envelope)
+
+    @staticmethod
+    def _read_finish_reason(envelope: Any) -> Optional[str]:
+        """Read Ollama's ``done_reason`` from a chat envelope.
+
+        Returns ``None`` when the envelope is not a mapping, when the
+        field is absent, when it is ``null``, or when it is not a
+        string. A finish reason is never invented and never normalised
+        beyond being a plain string: the provider's own vocabulary is
+        preserved so that a new reason (a future Ollama release, say)
+        is reported as the provider reported it.
+        """
+
+        if not isinstance(envelope, dict):
+            return None
+
+        reason = envelope.get("done_reason")
+        if not isinstance(reason, str):
+            return None
+
+        reason = reason.strip()
+        return reason or None
 
     # ── Helpers ───────────────────────────────────────────────────────
 
@@ -283,6 +349,47 @@ class OllamaProvider:
                 names.append(entry)
         return names
 
+    def _log_output_diagnostic(
+        self,
+        *,
+        category: str,
+        content: Optional[str] = None,
+    ) -> None:
+        """Record safe metadata about a rejected provider output.
+
+        The record is **metadata only**. It carries the validation
+        category, the provider and model identifiers, the finish reason
+        the provider reported, the *length* of the rejected content and
+        the configured generation budget. It never carries the content
+        itself, the parsed payload, a prompt, a source description or
+        any credential.
+
+        The character count is a length, not a sample: it says how much
+        text arrived, never what it said. The word count is deliberately
+        **not** computed here, because measuring it would mean parsing
+        the rejected text, and a rejected text is exactly the content
+        this method must not touch.
+
+        The diagnostic is best-effort: it can never raise, so it can
+        never turn a generation failure into a different failure.
+        """
+
+        try:
+            length = len(content) if isinstance(content, str) else None
+            logger.warning(
+                "ollama_output_rejected category=%s provider=ollama model_id=%s "
+                "finish_reason=%s content_chars=%s num_predict=%s "
+                "appears_truncated=%s",
+                category,
+                self._model_id,
+                self._last_finish_reason or "unknown",
+                length if length is not None else "unknown",
+                self._num_predict,
+                "true" if self._last_finish_reason == "length" else "false",
+            )
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail
+            pass
+
     def _extract_payload(self, envelope: Any) -> Dict[str, Any]:
         """Pull the JSON payload out of the Ollama chat envelope.
 
@@ -295,6 +402,7 @@ class OllamaProvider:
 
         if not isinstance(envelope, dict):
             logger.warning("ollama_envelope_not_object")
+            self._log_output_diagnostic(category="envelope_not_object")
             raise InvalidProviderOutputError(
                 "The local Ollama server returned an unreadable response."
             )
@@ -302,6 +410,7 @@ class OllamaProvider:
         message = envelope.get("message")
         if not isinstance(message, dict):
             logger.warning("ollama_envelope_missing_message")
+            self._log_output_diagnostic(category="envelope_missing_message")
             raise InvalidProviderOutputError(
                 "The local Ollama server returned an unreadable response."
             )
@@ -309,6 +418,7 @@ class OllamaProvider:
         content = message.get("content")
         if not isinstance(content, str):
             logger.warning("ollama_envelope_missing_content")
+            self._log_output_diagnostic(category="envelope_missing_content")
             raise InvalidProviderOutputError(
                 "The local Ollama server returned no content."
             )
@@ -316,6 +426,7 @@ class OllamaProvider:
         text = content.strip()
         if not text:
             logger.warning("ollama_envelope_empty_content")
+            self._log_output_diagnostic(category="envelope_empty_content")
             raise InvalidProviderOutputError(
                 "The local Ollama server returned no content."
             )
@@ -334,12 +445,22 @@ class OllamaProvider:
             parsed = json.loads(text)
         except (ValueError, json.JSONDecodeError) as exc:
             logger.warning("ollama_content_invalid_json")
+            # The length of the rejected text is the diagnostic that
+            # matters here: a generation cut short by the budget arrives
+            # as a large, unparseable fragment, and the finish reason
+            # says whether that is what happened.
+            self._log_output_diagnostic(
+                category="content_invalid_json", content=text
+            )
             raise InvalidProviderOutputError(
                 "The local Ollama server returned malformed JSON."
             ) from exc
 
         if not isinstance(parsed, dict):
             logger.warning("ollama_content_not_object")
+            self._log_output_diagnostic(
+                category="content_not_object", content=text
+            )
             raise InvalidProviderOutputError(
                 "The local Ollama server returned a malformed payload."
             )

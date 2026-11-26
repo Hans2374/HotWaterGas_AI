@@ -180,6 +180,49 @@ class DescriptionTranslationService:
         """The model id the underlying provider will use."""
         return self._provider.model_id
 
+    def _finish_reason(self) -> Optional[str]:
+        """The finish reason the provider reported, when it exposes one.
+
+        The provider contract does not require a finish reason, so this
+        is read **defensively**: a provider that does not expose the
+        attribute yields ``None``, and a provider that exposes it but
+        reports nothing yields ``None`` as well. A finish reason is
+        never invented.
+
+        Reading it defensively is what keeps the contract unchanged: a
+        new provider is not required to implement anything new.
+        """
+
+        reader = getattr(self._provider, "last_finish_reason", None)
+        if reader is None:
+            return None
+        try:
+            value = reader() if callable(reader) else reader
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail
+            return None
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return value.strip()
+
+    def _num_predict(self) -> Optional[int]:
+        """The configured generation budget, when the provider exposes one.
+
+        Read defensively, for the same reason the finish reason is: the
+        provider contract does not require it, so its absence is normal
+        and must never fail a generation.
+        """
+
+        reader = getattr(self._provider, "num_predict", None)
+        if reader is None:
+            return None
+        try:
+            value = reader() if callable(reader) else reader
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
     def attach_steam_retriever(
         self, retriever: Optional["SteamPayloadRetrieverLike"]
     ) -> None:
@@ -346,6 +389,24 @@ class DescriptionTranslationService:
         text = draft.description.text
         word_count = count_words(text)
         if word_count > self._settings.max_description_words:
+            # The ceiling check is a rejection, and it is the one
+            # invalid-output path that used to be completely silent. It
+            # is now recorded with safe metadata only: the word count
+            # that breached the ceiling, the ceiling itself, and the
+            # finish reason the provider reported.
+            #
+            # The *text* is never logged — only its measured size. The
+            # diagnostic therefore says how large the rejected
+            # translation was, never what it said.
+            logger.warning(
+                "provider_output_over_ceiling word_count=%s max_description_words=%s "
+                "provider=ollama model_id=%s finish_reason=%s num_predict=%s",
+                word_count,
+                self._settings.max_description_words,
+                self._provider.model_id,
+                self._finish_reason() or "unknown",
+                self._num_predict() if self._num_predict() is not None else "unknown",
+            )
             raise InvalidProviderOutputError(
                 f"provider output exceeds the "
                 f"{self._settings.max_description_words}-word maximum"
@@ -478,6 +539,7 @@ class DescriptionTranslationService:
                 model_id=self._provider.model_id,
                 prompt_version=PROMPT_VERSION,
                 duration_ms=duration_ms,
+                finish_reason=self._finish_reason(),
                 generated_at=_utc_now_iso(),
             ),
             retrieved_at=retrieved_at,

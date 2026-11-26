@@ -1,8 +1,9 @@
 """FastAPI application entry point.
 
-The application hosts three internal routes and a liveness endpoint:
+The application hosts three internal routes and two operational endpoints:
 
 * ``GET /health`` — the liveness check.
+* ``GET /ready`` — the readiness check.
 * ``POST /internal/descriptions/generate`` — the English description
   translation route, served by the local Ollama provider.
 * ``POST /internal/steam/search`` — the Steam Store Search route.
@@ -39,6 +40,7 @@ from app.retrieval.steam_search import SteamSearchRetriever
 from app.routers import (
     descriptions,
     health,
+    readiness,
     steam_search,
 )
 from app.services.generation import DescriptionTranslationService
@@ -178,6 +180,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(health.router)
+    app.include_router(readiness.router)
     app.include_router(descriptions.router)
     app.include_router(steam_search.router)
 

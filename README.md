@@ -4,11 +4,12 @@ A small, isolated [FastAPI](https://fastapi.tiangolo.com/) service that hosts
 the AI Product Description Generation feature for the HotWaterGas e-commerce
 platform.
 
-The service exposes three routes:
+The service exposes three internal routes and two operational endpoints:
 
 | Route | Purpose |
 | --- | --- |
 | `GET /health` | Liveness check. |
+| `GET /ready` | Readiness check. |
 | `POST /internal/descriptions/generate` | English Steam description -> Vietnamese translation. |
 | `POST /internal/steam/search` | Steam Store Search. |
 
@@ -119,14 +120,55 @@ and (optionally) a local `.env` file. See `app/config.py` for the full list.
 | `OLLAMA_REQUEST_TIMEOUT_SECONDS` | `120` | Per-request timeout, 1–600 s. Local CPU inference is slow, so the default is generous. |
 | `OLLAMA_CONNECT_TIMEOUT_SECONDS` | `5` | TCP connect timeout, 1–60 s. Short, so a stopped Ollama fails fast. |
 | `OLLAMA_TAGS_TIMEOUT_SECONDS` | `10` | Timeout for the `/api/tags` model-availability probe, 1–60 s. The result is cached. |
-| `OLLAMA_NUM_PREDICT` | `2048` | Upper bound on generated tokens per call. |
+| `OLLAMA_NUM_PREDICT` | `4096` | Upper bound on generated tokens per call. Sized so a verbose draft can finish rather than being cut off by the budget. |
 | `OLLAMA_TEMPERATURE` | `0.2` | Sampling temperature, 0.0–2.0. Kept low for near-deterministic drafts. |
+| `MAX_DESCRIPTION_WORDS` | `1200` | **Hard ceiling** on the generated description, in whitespace-separated words. Text above it is **rejected, never truncated**. The legacy spelling `V3_MAX_DESCRIPTION_WORDS` is still honoured. |
 | `STEAM_RETRIEVAL_ENABLED` | `false` | Master switch for the optional Steam retrieval behind the translation route. When `false`, the route answers `502 steam_unavailable` rather than reaching out to Steam. |
 | `INTERNAL_SERVICE_TOKEN` | `""` | Shared secret that ASP.NET Core will present via the `X-Internal-Token` header. When empty the service fails closed: any `/internal/*` request returns HTTP 500 with `code: internal_token_not_configured`. Token values are restricted to ASCII (RFC 7230). Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. |
 
 > The `AI_GENERATION_ENABLED` flag accepts `true`, `false`, `1`, `0`, `yes`,
 > `no`, `on`, `off`, and the empty string (treated as `false`). Unknown
 > values raise a Pydantic validation error at startup.
+
+### How the local launcher supplies these values
+
+The service reads its configuration **once, at startup**. When it is
+started with the repository's `run-ai.ps1` launcher, the values reach the
+process as ordinary environment variables, projected from two local
+PowerShell files:
+
+| Layer | File | Contains | Committed? |
+| --- | --- | --- | --- |
+| Shared | `local-config.ps1` | The internal-service **secret** plus the shared tuning values | No — git-ignored, secret-bearing |
+| Overrides | `run-ai.local.ps1` | **Non-secret** per-machine tuning overrides | No — git-ignored (`/*.local.ps1`) |
+| Template | `local-config.example.ps1` | Placeholders for the shared layer | Yes |
+
+Precedence, highest first:
+
+```
+run-ai.local.ps1  ->  local-config.ps1  ->  the launcher's own default
+```
+
+`run-ai.local.ps1` exists so a knob can be retuned on one machine
+**without ever editing the secret-bearing file**. It is optional: when it
+is absent, `local-config.ps1` supplies every value exactly as before. An
+explicitly supplied value is never silently overridden — the override
+layer only wins because it is consulted first, and a knob it does not
+mention falls through unchanged.
+
+The launcher sets **process-scoped** variables only. It never writes a
+secret to disk, never puts one on a command line, never prints one, and
+never modifies persistent user- or machine-level environment variables.
+
+The two settings that govern output length are:
+
+| Setting | Environment variable | Launcher default | Meaning |
+| --- | --- | --- | --- |
+| Hard description ceiling | `MAX_DESCRIPTION_WORDS` | `1200` | Words above this are **rejected**, never truncated. |
+| Ollama generation budget | `OLLAMA_NUM_PREDICT` | `4096` | Upper bound on tokens generated per call. |
+
+Both are read at startup, so **the service must be restarted** for a
+change to take effect.
 
 ### Compile-time bounds (not env-driven)
 
@@ -135,21 +177,36 @@ the `Settings` object so application code reads a single typed surface:
 
 ### Translation bounds
 
-These bound what the translation endpoint accepts and produces. They are
-compile-time constants rather than environment settings for the request
-boundaries: they are part of the request contract, so an operator cannot
-relax them and silently change what the API accepts.
+These bound what the translation endpoint accepts and produces. Some are
+compile-time constants; others are environment-driven settings whose
+**default** is the constant shown here.
 
-| Bound | Value | Where it is enforced |
-| --- | --- | --- |
-| `min_target_words` | `500` | Soft target range. A shorter translation is returned with a warning, never padded. |
-| `max_target_words` | `600` | Soft target range. |
-| `max_description_words` | `800` | Hard ceiling. Text above it is rejected, never truncated. |
-| `max_source_bytes` | `10240` | The English source shown to the model. Applied at whole-block boundaries. |
-| `max_provider_input_bytes` | `32768` | Service boundary, before the model is called. HTTP 413 `request_too_large`. |
-| `max_request_bytes` | `8192` | Service boundary, before retrieval. HTTP 413 `request_too_large`. |
-| `max_product_name_length` | `200` | Request schema. A whitespace-only name is rejected. |
-| `min_source_tokens` | `350` | The source-sufficiency threshold. It selects the warning, never rejects. |
+| Bound | Value | Env-driven | Where it is enforced |
+| --- | --- | --- | --- |
+| `min_target_words` | `500` | yes (`MIN_TARGET_WORDS`) | Soft target range. A shorter translation is returned with a warning, never padded. |
+| `max_target_words` | `600` | yes (`MAX_TARGET_WORDS`) | Soft target range. |
+| `max_description_words` | `1200` | yes (`MAX_DESCRIPTION_WORDS`) | Hard ceiling. Text above it is rejected, never truncated. |
+| `max_source_bytes` | `10240` | yes (`MAX_SOURCE_BYTES`) | The English source shown to the model. Applied at whole-block boundaries. |
+| `max_provider_input_bytes` | `32768` | yes (`MAX_PROVIDER_INPUT_BYTES`) | Service boundary, before the model is called. HTTP 413 `request_too_large`. |
+| `max_request_bytes` | `8192` | no | Service boundary, before retrieval. HTTP 413 `request_too_large`. |
+| `max_product_name_length` | `200` | no | Request schema. A whitespace-only name is rejected. |
+| `min_source_tokens` | `350` | yes (`MIN_SOURCE_TOKENS`) | The source-sufficiency threshold. It selects the warning, never rejects. |
+
+Each environment-driven bound also accepts the legacy `V3_*` spelling, so a
+deployment that still exports the old name keeps working. The neutral
+spelling wins when both are present.
+
+> The **request** boundaries (`max_request_bytes`, `max_product_name_length`)
+> are compile-time constants by design: they are part of the request
+> contract, so an operator cannot relax them and silently change what the
+> API accepts.
+
+> `max_description_words` is a **rejection** boundary, not a truncation
+> boundary. A description longer than the ceiling is refused outright; the
+> text is never trimmed to fit. The ceiling sits well above the prompt's
+> soft target of 500–600 words on purpose, so that a draft which
+> overshoots the soft target but finished cleanly is accepted rather than
+> rejected.
 
 Every one of these **rejects**; none of them truncates. A request that is
 refused tells the caller that something was wrong, while a request that is
@@ -198,6 +255,181 @@ The interactive API documentation is available at:
 
 ---
 
+## Running the service in Docker
+
+The service is packaged as a standalone container. The image contains the
+**application tier only** — see [Docker image contents](#docker-image-contents)
+for exactly what is and is not inside it.
+
+### Build
+
+From the **repository root** (the directory that contains `HotWaterGas_AI`):
+
+```bash
+docker build -t hotwatergas-ai:local HotWaterGas_AI
+```
+
+The build context is `HotWaterGas_AI/`. Its `.dockerignore` keeps the
+context to the application source and the lock file only.
+
+### Run
+
+Configuration is supplied entirely through **environment variables**. No
+configuration file and no secret is baked into the image. The values below
+are **placeholders** — replace them with your own.
+
+```bash
+docker run --rm \
+  --name hotwatergas-ai \
+  -p 8000:8000 \
+  -e APP_ENV=production \
+  -e AI_GENERATION_ENABLED=true \
+  -e INTERNAL_SERVICE_TOKEN=<your-internal-token> \
+  -e OLLAMA_BASE_URL=http://host.docker.internal:11434 \
+  -e OLLAMA_MODEL_ID=qwen3:8b \
+  hotwatergas-ai:local
+```
+
+On Linux, `host.docker.internal` is not defined by default. Add
+`--add-host=host.docker.internal:host-gateway` to the `docker run` command
+if Ollama runs on the Docker host, or use the host's private-network
+address directly.
+
+### Port mapping
+
+The container listens on port **8000** inside the container and binds to
+`0.0.0.0`. The `-p 8000:8000` mapping publishes it on the host. The
+service is reachable at <http://127.0.0.1:8000> on the host.
+
+Only one port is exposed. Nothing else is published.
+
+### Health-check behavior
+
+The image declares a Docker `HEALTHCHECK` that calls:
+
+```
+GET http://localhost:8000/ready
+```
+
+* **Interval** — every 30 s.
+* **Timeout** — 20 s.
+* **Start period** — 30 s (failures during this window do not count
+  towards the container being marked unhealthy).
+* **Retries** — 3 consecutive failures mark the container unhealthy.
+
+**Why a 20 s timeout.** The readiness endpoint probes the provider's
+`/api/tags` before answering. That probe is bounded by
+`OLLAMA_TAGS_TIMEOUT_SECONDS` (default **10 s**) plus
+`OLLAMA_CONNECT_TIMEOUT_SECONDS` (default **5 s**) — a worst case of
+**15 s**. A timeout shorter than that would let Docker mark a container
+unhealthy while it is merely waiting on a slow provider, so the check
+allows headroom above the worst case.
+
+**What the check measures.** `/ready` returns HTTP 200 when the service
+can serve a request, and HTTP 503 when AI generation is enabled but
+broken (provider unreachable, model missing, or the internal token is not
+configured). `curl --fail` treats the 503 as a failure, so a container
+whose provider has gone away is correctly reported as unhealthy.
+
+### Configuration requirements
+
+All runtime configuration comes from environment variables. The most
+important ones:
+
+| Variable | Purpose | Notes |
+| --- | --- | --- |
+| `APP_ENV` | Runtime environment | `development`, `staging` or `production`. |
+| `AI_GENERATION_ENABLED` | Master switch for AI generation | `true` to enable. |
+| `INTERNAL_SERVICE_TOKEN` | Shared secret presented by the .NET backend via `X-Internal-Token` | **Required** when AI generation is enabled. |
+| `OLLAMA_BASE_URL` | Base URL of the Ollama HTTP API | Must be a loopback or private-network address. |
+| `OLLAMA_MODEL_ID` | Model id requested from Ollama | Must already be pulled on the provider. |
+| `STEAM_RETRIEVAL_ENABLED` | Enables the optional Steam retrieval | Off by default. |
+
+See [Configuration](#configuration) for the full list.
+
+> **Note:** the service reads a `.env` file if one is present in the
+> working directory. The image deliberately ships **no** `.env` file, so
+> in a container the environment variables above are the only source of
+> configuration.
+
+### AI-disabled behavior
+
+`AI_GENERATION_ENABLED=false` is a **supported deployment state**, not a
+fault. In that mode the service starts normally, the generation endpoint
+returns a "feature disabled" response instead of generating, and
+`GET /ready` returns **HTTP 200** with:
+
+```json
+{
+  "status": "ready",
+  "ready": true,
+  "ai_generation_enabled": false,
+  "checks": [
+    { "name": "ai_generation", "status": "disabled", "code": "ai_disabled" }
+  ]
+}
+```
+
+Because the readiness endpoint reports success in this state, an
+AI-disabled container stays **healthy**. This is intentional: a container
+that is correctly configured to do nothing should not be restarted in a
+loop by an orchestrator.
+
+### External provider requirements
+
+The container does **not** include an inference model. Ollama runs as a
+**separate** service, on the Docker host or on another machine on the same
+private network. Before starting the container:
+
+1. Ollama must be running and reachable at `OLLAMA_BASE_URL`.
+2. The model named by `OLLAMA_MODEL_ID` must already be present on the
+   provider (`ollama pull <model-id>`).
+3. `INTERNAL_SERVICE_TOKEN` must match the token the .NET backend
+   presents, or the internal endpoints will reject the request.
+
+If Ollama is unreachable, `GET /ready` returns HTTP 503 and the container
+is reported as unhealthy — the container will not generate anything.
+
+> ⚠️ **Never expose Ollama publicly.** Ollama's HTTP API has **no
+> authentication** and no access control. Bind it to `127.0.0.1` or to a
+> private-network interface only. Never publish port `11434` to the
+> internet, and never place it behind a public reverse proxy without
+> adding your own authentication layer. The AI service itself is the only
+> component that should be able to reach it.
+
+### Docker image contents
+
+| Included | Not included |
+| --- | --- |
+| The `app/` package (application code) | The Ollama inference server |
+| The pinned Python dependencies (`requirements.lock.txt`) | Model weights or a model download |
+| `curl` (used by the health check) | GPU / CUDA runtimes |
+| — | Any `.env` file, API token or credential |
+| — | The test suite or development tooling |
+
+The container runs as an **unprivileged** user (`appuser`, UID `10001`),
+not as `root`.
+
+### Dependency installation strategy
+
+The image installs dependencies from `requirements.lock.txt`, which pins
+**exact versions and sha256 hashes** for every package. The install runs
+with `--require-hashes`, so pip refuses to install anything whose hash
+does not match the lock file. The same lock file therefore always
+produces the same dependency tree.
+
+`requirements.txt` holds the *direct* requirements as version ranges and
+is used for local development. The lock file is the authoritative set for
+the image.
+
+To regenerate the lock file:
+
+```bash
+python tools/generate_lock.py --out requirements.lock.txt
+```
+
+---
+
 ## Endpoints
 
 ### `GET /health` — liveness
@@ -210,7 +442,74 @@ FastAPI application are running. It does **not**:
 * Verify the `INTERNAL_SERVICE_TOKEN`.
 * Confirm that AI generation is operationally ready.
 
-A future **readiness** check may be added in a later phase.
+The **readiness** counterpart is `GET /ready`, documented below.
+
+### `GET /ready` — readiness
+
+A **readiness** check. It answers a different question from `/health`:
+*"can this service serve an AI generation request right now?"*
+
+It is **public** — like `/health` — because an orchestrator or a container
+health check polls it and cannot present the internal service token. The
+response carries no sensitive information.
+
+The endpoint **never** triggers inference, never calls Steam, and never
+returns a configuration value (no token, no base URL, no model id, no
+exception message).
+
+**Response shape**
+
+```json
+{
+  "status": "ready",
+  "ready": true,
+  "ai_generation_enabled": false,
+  "checks": [
+    { "name": "ai_generation", "status": "disabled", "code": "ai_disabled" }
+  ]
+}
+```
+
+**The three states**
+
+| State | HTTP | `ready` | Reported as |
+| --- | --- | --- | --- |
+| AI **disabled intentionally** | 200 | `true` | `ai_generation` → `status: "disabled"`, `code: "ai_disabled"` |
+| AI enabled, dependencies available | 200 | `true` | every check → `status: "ok"` |
+| AI enabled, a dependency missing/unavailable | 503 | `false` | the failing check → `status: "failed"` with a stable `code` |
+
+> **A disabled service is ready.** AI being switched off is a supported
+> deployment state, not a fault. Reporting it as "not ready" would
+> misdescribe a healthy service and would make an orchestrator treat a
+> correctly-configured container as broken.
+
+**The checks**
+
+| Check name | What it verifies | Fails when |
+| --- | --- | --- |
+| `ai_generation` | the master switch | — (reports the disabled state) |
+| `internal_token` | `INTERNAL_SERVICE_TOKEN` is set | the token is empty |
+| `provider_configuration` | the provider is selected and was built | the provider is unsupported or unconfigured |
+| `steam_retrieval_configuration` | Steam retrieval is enabled and built | Steam is disabled — the translation path would have no English source |
+| `provider_availability` | the provider's cached `/api/tags` preflight | the provider is unreachable, timed out, or the model is missing |
+
+**Codes**
+
+| Code | Meaning |
+| --- | --- |
+| `ai_disabled` | AI generation is switched off. |
+| `internal_token_not_configured` | No internal service token is configured. |
+| `provider_not_configured` | The provider is not configured or not supported. |
+| `steam_retrieval_not_configured` | Steam retrieval is off, so generation cannot succeed. |
+| `provider_available` | The provider answered and the model is present. |
+| `provider_unavailable` | The provider could not be reached. |
+| `provider_model_not_found` | The configured model is not installed. |
+| `provider_timeout` | The provider did not answer the availability probe in time. |
+| `provider_probe_unavailable` | The provider exposes no preflight; the check was skipped. |
+
+The probe is the provider's own **cached** `/api/tags` check — the same
+mechanism the generation path uses to detect a missing model — so repeated
+readiness checks do not multiply the round-trips.
 
 ### `POST /internal/descriptions/generate` — English → Vietnamese translation
 
@@ -379,6 +678,7 @@ The current test suite covers:
 * `test_config.py` — default values, boolean coercion, repr safety, the removal of the structured-draft settings, and the legacy environment-variable aliases.
 * `test_config_provider.py` — provider selection, Ollama defaults, timeout bounds, repr safety.
 * `test_health.py` — `/health` status, JSON shape, no secret leakage.
+* `test_readiness.py` — `/ready` across all three states (AI disabled, AI enabled and ready, AI enabled but not ready), the no-inference / no-external-call guarantee, and the absence of sensitive values.
 * `test_startup.py` — the FastAPI app boots without a provider credential.
 * `test_description_fields.py` — the version-neutral shared field value objects and their pinned schema identities.
 * `test_validators.py` — output text normalisation, word counting, hard ceiling.
@@ -483,7 +783,9 @@ Invoke-RestMethod `
 The service applies conservative input and output bounds appropriate for
 short product descriptions. The current defaults are:
 
-* Max tokens per translation: **800**.
+* Max words per description: **1200** (hard ceiling; a longer one is
+  rejected, never truncated).
+* Max tokens per Ollama call: **4096**.
 * Per-request timeout: **120 seconds** (local Ollama).
 * Max request payload: **8 192 bytes**.
 * Max provider input: **32 768 bytes**.
@@ -535,6 +837,7 @@ HotWaterGas_AI/
 │   ├── errors_http.py            # shared HTTP error helpers + auth handlers
 │   ├── logging_config.py         # Safe root-logger configuration
 │   ├── main.py                   # FastAPI app factory + lifespan
+│   ├── readiness.py               # readiness evaluation (the decision)
 │   ├── providers/
 │   │   ├── __init__.py           # provider factory (LLM_PROVIDER selection)
 │   │   ├── base.py               # StructuredProvider protocol
@@ -566,6 +869,7 @@ HotWaterGas_AI/
 │   └── routers/
 │       ├── __init__.py
 │       ├── health.py             # GET /health
+│       ├── readiness.py          # GET /ready
 │       ├── descriptions.py       # POST /internal/descriptions/generate
 │       └── steam_search.py       # POST /internal/steam/search
 └── tests/
@@ -575,6 +879,7 @@ HotWaterGas_AI/
     │   └── README.md             # fixture provenance (source URL, locale, date)
     ├── test_config.py
     ├── test_health.py
+    ├── test_readiness.py
     ├── test_startup.py
     ├── test_description_fields.py
     ├── test_validators.py
