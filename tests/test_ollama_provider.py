@@ -186,7 +186,13 @@ class TestRequestConstruction:
         )
         assert recorder.last_json()["model"] == "qwen3:8b"
 
-    def test_stream_is_false(self) -> None:
+    def test_stream_is_true(self) -> None:
+        # The upstream request is streamed on purpose. The non-streaming
+        # form delivers the whole answer in one response body, so the
+        # client learns nothing until the model has finished and there
+        # is no point at which it can stop the generation. The
+        # streaming form is the only one that can be aborted, so a
+        # cancellation is only meaningful with it.
         recorder = _Recorder()
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -199,7 +205,7 @@ class TestRequestConstruction:
             user_prompt="USR",
             json_schema={"type": "object"},
         )
-        assert recorder.last_json()["stream"] is False
+        assert recorder.last_json()["stream"] is True
 
     def test_format_carries_the_json_schema(self) -> None:
         recorder = _Recorder()

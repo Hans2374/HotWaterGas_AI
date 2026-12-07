@@ -24,13 +24,16 @@ The route never logs request bodies, tokens, or generated content.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any
+import threading
+from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.dependencies.auth import require_internal_token
 from app.errors import (
+    GenerationCancelledError,
     GenerationDisabledError,
     MissingOllamaConfigError,
 )
@@ -50,6 +53,19 @@ from app.services.generation import DescriptionTranslationService
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/internal/descriptions", tags=["descriptions"])
+
+
+#: How often the disconnect watcher checks whether the client is still
+#: connected, in seconds.
+#:
+#: The watcher is the only way the service can learn that the caller
+#: went away: the generation itself is a **blocking** call, so the
+#: request handler is busy and cannot poll the connection itself.
+#:
+#: The interval is short enough that a cancellation is noticed while
+#: the model is still working, and long enough that the watcher costs
+#: almost nothing.
+DISCONNECT_POLL_INTERVAL_SECONDS = 0.1
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
@@ -152,7 +168,7 @@ LEGACY_PATH = "/generate-v3"
     },
     dependencies=[Depends(require_internal_token)],
 )
-def generate_description(
+async def generate_description(
     payload: GenerateDescriptionRequest,
     request: Request,
 ) -> GenerateDescriptionResponse:
@@ -165,6 +181,23 @@ def generate_description(
     The Steam retrieval is **required** for this path: without an
     App ID there is no English source to translate. A Steam failure is
     reported as an HTTP error rather than as a translation of nothing.
+
+    ── The cancellation ───────────────────────────────────────────────
+    The route is **async**, and the generation runs in a worker thread.
+    That is what makes a cancellation observable at all: the blocking
+    generation would otherwise occupy the event loop, and nothing
+    could watch the connection while the model worked.
+
+    A watcher polls ``request.is_disconnected()``. When the caller
+    goes away — the .NET client abandoned the request — the watcher
+    sets the cancellation event, and the provider aborts the
+    generation.
+
+    The handler then raises
+    :class:`app.errors.GenerationCancelledError`, which the error
+    handler maps to HTTP 499. The response is never a success: a
+    cancelled generation produced no description, and a 200 with an
+    empty body would be indistinguishable from a real translation.
     """
 
     settings = getattr(request.app.state, "settings", None)
@@ -186,7 +219,132 @@ def generate_description(
         raise MissingOllamaConfigError()
 
     service = _service(request)
-    return service.generate(payload)
+
+    # The cancellation signal. A plain ``threading.Event`` is used
+    # because the provider and the service are synchronous: the event
+    # crosses the thread boundary without a loop-specific primitive.
+    cancel_event = threading.Event()
+
+    # The watcher is told to stop through a second event, so it never
+    # has to be left running after the generation finished.
+    stop_event = asyncio.Event()
+
+    watcher = asyncio.create_task(
+        _watch_for_disconnect(request, cancel_event, stop_event)
+    )
+
+    try:
+        # The blocking generation runs in a worker thread, so the event
+        # loop stays free to run the watcher.
+        return await asyncio.to_thread(
+            _call_service, service, payload, cancel_event
+        )
+    except GenerationCancelledError:
+        raise
+    finally:
+        # The watcher is always stopped, on every path: a successful
+        # generation must not leave a background task polling the
+        # connection.
+        stop_event.set()
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            # The watcher was cancelled on purpose. The cancellation is
+            # only swallowed when it belongs to the watcher itself: a
+            # cancellation of *this* request must still propagate.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:  # noqa: BLE001
+            # The watcher failed on its own. Both cases are irrelevant
+            # here: the generation's own outcome is the one that
+            # matters, and it is reported by the return or by the
+            # exception it raised.
+            pass
+
+
+def _call_service(
+    service: DescriptionTranslationService,
+    payload: GenerateDescriptionRequest,
+    cancel_event: threading.Event,
+) -> GenerateDescriptionResponse:
+    """Run the generation, passing the cancellation signal if it accepts it.
+
+    The ``cancel_event`` is an **optional** part of the service
+    contract: it was widened, never narrowed, so a service that
+    predates it — or a test double written against the older
+    signature — is still a valid implementation.
+
+    Such a service cannot abort the upstream generation, but it must
+    not fail with a ``TypeError`` either. The event is therefore passed
+    only when the callable actually accepts it.
+    """
+
+    import inspect
+
+    kwargs: Dict[str, Any] = {}
+    try:
+        parameters = inspect.signature(service.generate).parameters
+        accepts_event = "cancel_event" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        accepts_event = False
+
+    if accepts_event:
+        kwargs["cancel_event"] = cancel_event
+
+    return service.generate(payload, **kwargs)
+
+
+async def _watch_for_disconnect(
+    request: Request,
+    cancel_event: threading.Event,
+    stop_event: asyncio.Event,
+) -> None:
+    """Set the cancellation event when the client disconnects.
+
+    The watcher reads the ASGI receive channel directly.
+
+    It deliberately does **not** use
+    ``request.is_disconnected()``. That helper consumes the receive
+    channel through a cancelled ``anyio`` scope, and the cancellation
+    it installs is indistinguishable from a cancellation of the
+    watcher itself: the watcher survives the cancellation and keeps
+    polling, and the handler then waits for a watcher that never
+    stops. Reading the channel directly keeps the two concerns apart —
+    the watcher is the only reader, and cancelling it really cancels
+    it.
+
+    The watcher stops when the request finishes. It is cancelled by the
+    handler once the generation completes, so it never outlives the
+    request it watches.
+    """
+
+    while not stop_event.is_set():
+        try:
+            message = await request.receive()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            # A watcher that cannot read the connection state must not
+            # fail the request. It simply stops watching.
+            return
+
+        if not isinstance(message, dict):
+            return
+
+        if message.get("type") == "http.disconnect":
+            logger.warning("client_disconnected generation_cancelled")
+            cancel_event.set()
+            return
+
+        # Any other message (a body chunk, for instance) is not a
+        # disconnect. The watcher yields briefly so it cannot spin on a
+        # channel that keeps producing messages.
+        await asyncio.sleep(DISCONNECT_POLL_INTERVAL_SECONDS)
 
 
 @router.post(
@@ -196,7 +354,7 @@ def generate_description(
     include_in_schema=False,
     dependencies=[Depends(require_internal_token)],
 )
-def generate_description_legacy(
+async def generate_description_legacy(
     payload: GenerateDescriptionRequest,
     request: Request,
 ) -> GenerateDescriptionResponse:
@@ -211,7 +369,7 @@ def generate_description_legacy(
     advertises only the canonical path.
     """
 
-    return generate_description(payload, request)
+    return await generate_description(payload, request)
 
 
 __all__ = [

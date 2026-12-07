@@ -169,6 +169,43 @@ class RequestTooLargeError(HotWaterGasAIError):
     public_code = "request_too_large"
 
 
+# ── Cancellation ───────────────────────────────────────────────────────────
+
+
+class GenerationCancelledError(HotWaterGasAIError):
+    """The generation was cancelled before it produced a result.
+
+    HTTP 499 — the client went away, or the request was cancelled
+    deliberately. The status is Nginx's non-standard "client closed
+    request": it is not part of the successful range and it is not a
+    server fault, so it must never be confused with an upstream
+    failure.
+
+    ── Why this is its own error and not a provider failure ───────────────
+    A cancelled generation is **not** a failed generation. The two
+    differ in three ways that matter to every caller:
+
+    * the *cause* is the caller's intent, not the provider's health;
+    * the *outcome* is not "the upstream could not produce a
+      description", so it must not be classified as a retryable
+      upstream outage — retrying would start a generation nobody
+      wants;
+    * the *message* must never claim the provider failed, because the
+      provider may well have been perfectly healthy.
+
+    Classifying it as an ordinary provider failure is what makes a
+    cancelled job look like a failed one, and it is why the .NET
+    worker must be able to tell the two apart.
+    """
+
+    http_status = 499
+    public_code = "generation_cancelled"
+
+    def __init__(self, message: str = "", *, outcome: str = "cancelled") -> None:
+        super().__init__(message or self.__class__.__name__)
+        self.outcome = outcome
+
+
 # ── Steam retrieval ───────────────────────────────────────────────────────
 #
 # Steam retrieval is an **optional enrichment** of the draft. A Steam

@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import json as _json
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
@@ -69,6 +70,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.errors import (
+    GenerationCancelledError,
     GenerationDisabledError,
     InvalidProviderOutputError,
     MissingOllamaConfigError,
@@ -236,12 +238,33 @@ class DescriptionTranslationService:
         self._steam_retriever = retriever
 
     def generate(
-        self, request: GenerateDescriptionRequest
+        self,
+        request: GenerateDescriptionRequest,
+        cancel_event: Optional[threading.Event] = None,
     ) -> GenerateDescriptionResponse:
         """Produce a translated description for the given request.
 
         Raises a domain exception on failure. A failure is **never**
         returned as a partial response: the two are kept strictly apart.
+
+        ── The cancellation seam ─────────────────────────────────────────
+        The ``cancel_event`` is an **optional** cancellation signal. It
+        is checked at every boundary the service controls:
+
+        * before the Steam retrieval, so a cancelled request never
+          starts a network call;
+        * before the provider call, so a cancelled request never starts
+          a generation;
+        * and it is handed to the provider itself, so the generation can
+          be aborted **while the model is working** rather than only
+          after it has finished.
+
+        A cancellation raises
+        :class:`app.errors.GenerationCancelledError`. It is never
+        converted into an ordinary provider failure, and it is never
+        returned as a partial response: a cancelled generation produced
+        no description, and saying otherwise would be a lie the caller
+        would act on.
         """
 
         if not self._settings.ai_generation_enabled:
@@ -253,6 +276,8 @@ class DescriptionTranslationService:
             raise MissingOllamaConfigError(
                 "The Ollama provider is not fully configured on this server."
             )
+
+        self._raise_if_cancelled(cancel_event)
 
         warnings: List[DescriptionWarning] = []
         retrieved_at = _utc_now_iso()
@@ -280,6 +305,8 @@ class DescriptionTranslationService:
                     "steam_retrieval_failed app_id=%s", request.steam_app_id
                 )
                 raise
+
+        self._raise_if_cancelled(cancel_event)
 
         # ── Deterministic facts ───────────────────────────────────────
         # The deterministic fact mapping, applied to the same payload.
@@ -365,13 +392,20 @@ class DescriptionTranslationService:
         )
 
         # ── Provider ──────────────────────────────────────────────────
+        self._raise_if_cancelled(cancel_event)
+
         started = time.monotonic()
         try:
-            raw_payload = self._provider.generate_structured(
+            raw_payload = self._call_provider(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                json_schema=PROVIDER_JSON_SCHEMA,
+                cancel_event=cancel_event,
             )
+        except GenerationCancelledError:
+            # A cancellation is not a provider failure. It is re-raised
+            # unchanged so the route layer can report it as a
+            # cancellation — HTTP 499 — rather than as an outage.
+            raise
         except ProviderError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -382,6 +416,10 @@ class DescriptionTranslationService:
                 "The provider returned an unusable structured payload."
             ) from exc
         duration_ms = int((time.monotonic() - started) * 1000)
+
+        # A cancellation that landed while the provider was working must
+        # not produce a result.
+        self._raise_if_cancelled(cancel_event)
 
         draft = self._parse_draft(raw_payload)
 
@@ -545,7 +583,94 @@ class DescriptionTranslationService:
             retrieved_at=retrieved_at,
         )
 
+    # ── Provider invocation ──────────────────────────────────────────
+
+    def _call_provider(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        cancel_event: Optional[threading.Event],
+    ) -> Dict[str, Any]:
+        """Call the provider, passing the cancellation signal if it can.
+
+        The ``cancel_event`` is an **optional** part of the provider
+        contract: the contract was widened, never narrowed, so a
+        provider that predates it — or a test double that was written
+        against the older signature — is still a valid implementation.
+
+        Such a provider cannot abort the upstream generation, but it
+        must not fail with a ``TypeError`` either. The event is
+        therefore passed only when the callable actually accepts it,
+        and the cancellation still takes effect at every boundary the
+        service controls: before the retrieval, before the call and
+        after the call.
+
+        The inspection is defensive on purpose. A provider whose
+        signature cannot be read is called **without** the event: a
+        broken ``__signature__`` must never cost the caller a
+        translation.
+        """
+
+        kwargs: Dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "json_schema": PROVIDER_JSON_SCHEMA,
+        }
+
+        if cancel_event is not None and self._provider_accepts_cancel_event():
+            kwargs["cancel_event"] = cancel_event
+
+        return self._provider.generate_structured(**kwargs)
+
+    def _provider_accepts_cancel_event(self) -> bool:
+        """Report whether the provider accepts a ``cancel_event``.
+
+        The check is made against the callable's signature. When the
+        signature cannot be inspected the answer is ``False``: the
+        event is then simply not passed, and the generation is
+        cancelled at the service's own boundaries instead.
+        """
+
+        import inspect
+
+        try:
+            parameters = inspect.signature(
+                self._provider.generate_structured
+            ).parameters
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return False
+
+        for name, parameter in parameters.items():
+            if name == "cancel_event":
+                return True
+            if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+                # ``**kwargs`` accepts the event as well.
+                return True
+
+        return False
+
     # ── Parsing ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
+        """Abort the generation when the cancellation event is set.
+
+        The event is optional. When it is absent the generation runs to
+        its conclusion exactly as it did before.
+
+        The raised error is
+        :class:`app.errors.GenerationCancelledError`, never an ordinary
+        provider failure: the upstream was not unhealthy, and a caller
+        that treated a cancellation as an outage would retry a
+        generation nobody asked for.
+        """
+
+        if cancel_event is not None and cancel_event.is_set():
+            logger.warning("generation_cancelled")
+            raise GenerationCancelledError(
+                "The generation was cancelled before it completed."
+            )
 
     @staticmethod
     def _parse_draft(raw_payload: Dict[str, Any]) -> DescriptionTranslationDraft:

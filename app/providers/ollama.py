@@ -15,10 +15,14 @@ Design notes
   ``format`` field, so the model is constrained to the requested
   shape. This is *structural* assistance only: a schema-valid document
   is still an unverified draft, never a verified fact.
-* **Deterministic handling.** ``stream`` is always ``false`` so the
-  response is a single JSON document.
+* **Streaming, so a cancellation can actually stop the generation.**
+  The chat request is made with ``stream: true`` and the response is
+  consumed as NDJSON. See :meth:`OllamaProvider.generate_structured`
+  for why the streaming form is the only one that can be aborted.
 * **Bounded time.** Separate connect and request timeouts, plus a
-  short timeout for the ``/api/tags`` availability probe.
+  short timeout for the ``/api/tags`` availability probe. The total
+  generation budget is enforced on the stream as well, so a stalled
+  model cannot hold the request open indefinitely.
 * **No leakage.** Upstream response bodies, model output, prompts and
   stack traces are never returned to the caller. Only the exception
   *type* and the HTTP status code are logged.
@@ -28,12 +32,14 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any, Dict, List, Optional
 
 import httpx
 
 from app.config import Settings
 from app.errors import (
+    GenerationCancelledError,
     InvalidProviderOutputError,
     ProviderModelNotFoundError,
     ProviderTimeoutError,
@@ -223,15 +229,52 @@ class OllamaProvider:
         system_prompt: str,
         user_prompt: str,
         json_schema: Dict[str, Any],
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Call Ollama and return the parsed structured payload.
 
         Raises a :class:`app.errors.ProviderError` subclass on failure.
+
+        ── Why the request is streamed ───────────────────────────────────
+        The upstream request is made with ``stream: true`` and the
+        response is consumed as NDJSON. This is the **only** form that
+        can be aborted:
+
+        * with ``stream: false`` the whole document arrives in one
+          response body, and the client learns nothing until the
+          model has finished. There is no point at which the client
+          can stop the generation — closing the socket would abort
+          the *download*, not the *inference*, and Ollama would keep
+          generating to its own conclusion;
+        * with ``stream: true`` the model emits its output
+          incrementally. The client sees each chunk as it is produced,
+          so it can observe the cancellation signal *while the model
+          is still working* and close the connection at once. Ollama
+          detects the closed connection and stops the generation.
+
+        The trade-off is deliberate: the non-streaming form is
+        marginally simpler, but it cannot be cancelled at all, and a
+        cancellation that does not stop the generation is a
+        cancellation that did not happen.
+
+        ── How the cancellation is observed ─────────────────────────────
+        The ``cancel_event`` is checked before the request is issued
+        and again between every streamed chunk. The check between
+        chunks is what makes the cancellation *prompt*: the model
+        emits a chunk every few tens of milliseconds, so the abort
+        happens within that window rather than at the end of the
+        generation.
+
+        When the event is set, the provider raises
+        :class:`app.errors.GenerationCancelledError`. It never raises
+        an ordinary provider failure for a cancellation: the upstream
+        was not unhealthy, and a caller that retries a cancelled
+        generation would start one nobody wanted.
         """
 
         payload = {
             "model": self._model_id,
-            "stream": False,
+            "stream": True,
             "format": json_schema,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -243,12 +286,112 @@ class OllamaProvider:
             },
         }
 
+        # A cancellation that arrived before the request was issued must
+        # not start a generation at all.
+        self._raise_if_cancelled(cancel_event)
+
+        # ── The accumulated answer ───────────────────────────────────────
+        #
+        # In the streaming form every chunk carries only the **delta**
+        # of the assistant's message: the text produced since the
+        # previous chunk. The final chunk carries the finish reason and
+        # an empty message.
+        #
+        # The deltas are therefore concatenated here, and the result is
+        # presented to the extractor in the **same envelope shape** the
+        # non-streaming form returned. That keeps a single parsing path:
+        # the extractor, the fence stripping and the diagnostics are
+        # unchanged, and they cannot tell which form produced the
+        # answer.
+        content_parts: List[str] = []
+        envelope: Optional[Dict[str, Any]] = None
+
         try:
-            response = self._client.post(
+            with self._client.stream(
+                "POST",
                 f"{self._base_url}{CHAT_PATH}",
                 json=payload,
                 timeout=self._request_timeout,
-            )
+            ) as response:
+                if response.status_code == 404:
+                    # Ollama answers a missing model with 404 and a body
+                    # that echoes the model id. The body is not
+                    # propagated.
+                    logger.warning("ollama_model_not_found model_id=%s", self._model_id)
+                    # The model list may be stale; force a refresh next time.
+                    self._known_models = None
+                    raise ProviderModelNotFoundError(
+                        "The configured local model is not installed on the Ollama server."
+                    )
+
+                if response.status_code >= 400:
+                    logger.warning("ollama_http_error status=%s", response.status_code)
+                    raise ProviderUnavailableError(
+                        "The local Ollama server returned an error."
+                    )
+
+                for line in response.iter_lines():
+                    # ── The cancellation checkpoint ──────────────────────
+                    #
+                    # This runs once per streamed line, so the abort
+                    # happens within one chunk of the signal — while
+                    # the model is still generating. Leaving the
+                    # ``with`` block closes the response, which closes
+                    # the socket, and Ollama stops generating.
+                    self._raise_if_cancelled(cancel_event)
+
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+
+                    try:
+                        decoded = json.loads(stripped)
+                    except (ValueError, json.JSONDecodeError):
+                        # A malformed line is ignored rather than
+                        # failing the call: the stream carries the
+                        # answer in its chunks, and an unreadable
+                        # intermediate line does not necessarily make
+                        # the answer unusable.
+                        logger.warning("ollama_stream_invalid_json")
+                        continue
+
+                    if not isinstance(decoded, dict):
+                        continue
+
+                    message = decoded.get("message")
+                    if isinstance(message, dict):
+                        delta = message.get("content")
+                        if isinstance(delta, str) and delta:
+                            content_parts.append(delta)
+
+                    # The final chunk carries the finish reason and
+                    # marks the end of the generation.
+                    if decoded.get("done"):
+                        envelope = decoded
+
+            # The accumulated text is presented in the envelope shape the
+            # non-streaming form returned, so the extraction path is
+            # identical for both forms.
+            accumulated = "".join(content_parts)
+            if envelope is None:
+                # The stream ended without a final chunk. The answer is
+                # either unusable or incomplete, and either way it is not
+                # a valid structured payload.
+                logger.warning(
+                    "ollama_stream_incomplete chunks=%s", len(content_parts)
+                )
+                self._log_output_diagnostic(category="stream_incomplete")
+                raise InvalidProviderOutputError(
+                    "The local Ollama server returned an unreadable response."
+                )
+
+            envelope = dict(envelope)
+            envelope["message"] = {
+                "role": "assistant",
+                "content": accumulated,
+            }
+        except GenerationCancelledError:
+            raise
         except httpx.TimeoutException as exc:
             logger.warning("ollama_request_timeout")
             raise ProviderTimeoutError(
@@ -262,29 +405,9 @@ class OllamaProvider:
                 "The local Ollama server is currently unavailable."
             ) from exc
 
-        if response.status_code == 404:
-            # Ollama answers a missing model with 404 and a body that
-            # echoes the model id. The body is not propagated.
-            logger.warning("ollama_model_not_found model_id=%s", self._model_id)
-            # The model list may be stale; force a refresh next time.
-            self._known_models = None
-            raise ProviderModelNotFoundError(
-                "The configured local model is not installed on the Ollama server."
-            )
-
-        if response.status_code >= 400:
-            logger.warning("ollama_http_error status=%s", response.status_code)
-            raise ProviderUnavailableError(
-                "The local Ollama server returned an error."
-            )
-
-        try:
-            envelope = response.json()
-        except (ValueError, json.JSONDecodeError) as exc:
-            logger.warning("ollama_invalid_json_envelope")
-            raise InvalidProviderOutputError(
-                "The local Ollama server returned an unreadable response."
-            ) from exc
+        # A cancellation that landed between the last chunk and here is
+        # still a cancellation: the result must not be handed back.
+        self._raise_if_cancelled(cancel_event)
 
         # The finish reason is read from the envelope **before** the
         # payload is extracted, so it is recorded even when the payload
@@ -300,6 +423,20 @@ class OllamaProvider:
         self._last_finish_reason = self._read_finish_reason(envelope)
 
         return self._extract_payload(envelope)
+
+    @staticmethod
+    def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
+        """Abort with a cancellation error when the event is set.
+
+        The event is optional: a provider call that was not given one
+        is never cancelled this way.
+        """
+
+        if cancel_event is not None and cancel_event.is_set():
+            logger.warning("ollama_generation_cancelled")
+            raise GenerationCancelledError(
+                "The generation was cancelled before it completed."
+            )
 
     @staticmethod
     def _read_finish_reason(envelope: Any) -> Optional[str]:

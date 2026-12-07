@@ -597,6 +597,7 @@ failing.
 | 409 | `steam_identity_mismatch` | The retrieved title differs from the supplied product name. |
 | 413 | `request_too_large` | The request or the assembled provider input exceeds the configured size limit. |
 | 422 | `invalid_request` | The request payload is invalid. |
+| 499 | `generation_cancelled` | The caller went away before the generation completed. See **Request cancellation** below. |
 | 500 | `service_not_initialised` | The lifespan handler could not initialise the service. |
 | 500 | `internal_token_not_configured` | The server has no internal token configured. |
 | 502 | `provider_model_not_found` | The configured local model is not installed in Ollama. |
@@ -610,6 +611,118 @@ failing.
 > **No automatic regeneration.** The service calls the model exactly once per
 > request. A translation that comes out short is reported with a warning and
 > returned as-is; it is never padded, and it is never regenerated.
+
+#### Request cancellation
+
+The translation route is cancellable. If the caller closes the connection
+before the generation finishes, the service stops the upstream generation
+instead of running it to completion for nobody.
+
+**Why the upstream request is streamed**
+
+The provider calls Ollama with `"stream": true` and consumes the response as
+NDJSON. This is deliberate, and it is what makes a cancellation possible at
+all.
+
+With a non-streaming request the whole answer arrives in one response body.
+The client learns nothing until the model has finished, and there is no point
+at which it can intervene: closing the socket would abort the *download*, not
+the *inference*, and Ollama would keep generating to its own conclusion. With
+`stream: true` the model emits its output incrementally, so the service can
+observe the cancellation signal *while the model is still working* and close
+the connection at once. Ollama detects the closed connection and stops.
+
+The streamed form is invisible to API consumers. The service accumulates the
+message deltas and presents them to the parser in the same envelope shape the
+non-streaming form returned, so the extraction path, the fence stripping and
+the diagnostics are unchanged — and the **response payload and status codes
+are identical either way**.
+
+**How the disconnection is detected**
+
+The route handler is `async`, and the blocking generation runs in a worker
+thread (`asyncio.to_thread`). That is what makes the cancellation observable:
+a blocking generation would otherwise occupy the event loop, and nothing
+could watch the connection while the model worked.
+
+A background watcher task reads the ASGI receive channel directly and waits
+for an `http.disconnect` message. When it sees one, it sets a cancellation
+event. The watcher deliberately does **not** use `request.is_disconnected()`:
+that helper consumes the receive channel through a cancelled `anyio` scope,
+and the cancellation it installs is indistinguishable from a cancellation of
+the watcher itself — the watcher survives it and keeps polling, while the
+handler waits on a watcher that never stops. Reading the channel directly
+keeps the two concerns apart.
+
+The watcher is always stopped in the handler's `finally` block, on every
+path. A successful generation never leaves a background task polling the
+connection.
+
+**The cancellation checkpoints**
+
+The signal is checked at every boundary the service controls:
+
+| Checkpoint | Effect |
+| --- | --- |
+| Before the Steam retrieval | A cancelled request never starts a network call to Steam. |
+| Before the provider call | A cancelled request never starts a generation. |
+| Between every streamed chunk | The abort lands within one chunk of the signal, while the model is still generating. Leaving the response block closes the socket, and Ollama stops. |
+| After the provider returns | A cancellation that landed mid-generation still produces no result. |
+
+**What the caller sees — HTTP 499**
+
+A cancelled generation raises the domain error `GenerationCancelledError`,
+which carries `http_status = 499` and `public_code = "generation_cancelled"`.
+The dedicated handler returns the standard error envelope:
+
+```json
+{ "code": "generation_cancelled", "message": "The generation was cancelled before it completed." }
+```
+
+**499 is Nginx's non-standard "client closed request" status.** It is not in
+the successful range, and it is not a server fault — it must not be confused
+with an upstream failure. The service therefore reports a cancellation as its
+own status and code, separately from `provider_timeout` (504) and
+`provider_unavailable` (502).
+
+The error envelope contains **only** `code` and `message`. The internal
+exception text is never echoed to the caller.
+
+> **A cancelled generation is not a failed generation.** The cause is the
+> caller's intent, not the provider's health. It is not classified as a
+> retryable upstream outage, and the service does **not** regenerate it —
+> a retry would start a generation nobody asked for. A cancelled request
+> never returns a partial or successful response: a cancelled generation
+> produced no description, and a `200` with an empty body would be
+> indistinguishable from a real translation.
+
+**Scope and limits**
+
+* The **only** trigger is the caller disconnecting. There is no
+  server-side deadline, no per-request timeout that cancels a generation, and
+  no administrative cancel endpoint. The provider's own request timeout still
+  applies and is reported as `provider_timeout` (504), not as a cancellation.
+* A cancellation is observed at the checkpoints above, so the abort is
+  prompt but not instantaneous. The provider call is only passed the
+  cancellation event when the callable actually accepts it; a provider that
+  does not accept it cannot abort the upstream request, and the cancellation
+  then takes effect at the next boundary the service controls.
+* When the caller has already disconnected, the `499` response usually has
+  nowhere to go — the connection is gone. The status and code are what the
+  service produces; whether a given client observes them depends on how the
+  disconnect happened.
+
+**For operators**
+
+* A cancelled request is logged as `client_disconnected generation_cancelled`
+  by the watcher, and as `generation_cancelled` or `ollama_generation_cancelled`
+  by the service and provider layers.
+* A rising count of cancellations usually means a **client-side timeout** on
+  the caller, not a provider problem. It is a distinct signal from `502` /
+  `504` and should not be read as an outage.
+* Because the upstream generation is aborted, a cancellation also **frees the
+  local Ollama server** instead of leaving it to finish a generation whose
+  result is discarded.
 
 ### `POST /internal/steam/search` — Steam Store Search
 
