@@ -24,12 +24,21 @@ What this module does
   system requirements. macOS and Linux requirements are never included.
 * Emits **warnings** for the conditions an admin needs to know about:
   a truncated source, an insufficient source, a translation that came
-  out below the target range. Every warning is a statement about a
-  well-defined thing: the truncation warnings describe the **input**,
+  out below the target range, a translation that does not look
+  sufficiently Vietnamese, and a translation that shows mechanical
+  repetition. Every warning is a statement about a well-defined thing:
+  the truncation warnings describe the **input**,
   ``source_insufficient`` describes the **source**, and
-  ``translation_below_target`` describes the **output**.
+  ``translation_below_target``, ``output_language_unverified`` and
+  ``output_repetition_detected`` describe the **output**.
 * Measures the translated text on the server. The model's own word
   count is discarded.
+
+The two output-quality checks are **advisory**. They measure a
+mechanical signal — the share of Vietnamese diacritics, and the share of
+near-duplicate or copied content — and they report it. They never
+reject, rewrite, truncate or discard the generated text, and they never
+claim that the translation is factually accurate.
 
 What this module deliberately does NOT do
 ----------------------------------------
@@ -53,6 +62,7 @@ from __future__ import annotations
 
 import json as _json
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
@@ -60,12 +70,14 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.errors import (
+    GenerationCancelledError,
     GenerationDisabledError,
     InvalidProviderOutputError,
     MissingOllamaConfigError,
     ProviderError,
     RequestTooLargeError,
     SteamIdentityMismatchError,
+    SteamNoDescriptionError,
     SteamNotFoundError,
     SteamRetrievalError,
 )
@@ -101,7 +113,12 @@ from app.schemas.description import (
     DescriptionWarning,
 )
 from app.services.prompts import build_prompts
-from app.validators.output import count_words
+from app.validators.output import (
+    LANGUAGE_DIACRITIC_THRESHOLD,
+    assess_language,
+    assess_repetition,
+    count_words,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -110,7 +127,11 @@ logger = logging.getLogger(__name__)
 #: Version of the prompt template. Bump it whenever the prompt text
 #: changes so a stored translation can be traced back to the prompt that
 #: produced it.
-PROMPT_VERSION = "v3.1"
+#:
+#: ``v3.2`` — the product name was removed from the user prompt, so the
+#: model receives the selected description text and the task
+#: instructions only. The product title identity check is unchanged.
+PROMPT_VERSION = "v3.2"
 
 #: The JSON Schema sent to the provider. The provider receives exactly
 #: this document, so it doubles as the contract the model is held to.
@@ -161,6 +182,49 @@ class DescriptionTranslationService:
         """The model id the underlying provider will use."""
         return self._provider.model_id
 
+    def _finish_reason(self) -> Optional[str]:
+        """The finish reason the provider reported, when it exposes one.
+
+        The provider contract does not require a finish reason, so this
+        is read **defensively**: a provider that does not expose the
+        attribute yields ``None``, and a provider that exposes it but
+        reports nothing yields ``None`` as well. A finish reason is
+        never invented.
+
+        Reading it defensively is what keeps the contract unchanged: a
+        new provider is not required to implement anything new.
+        """
+
+        reader = getattr(self._provider, "last_finish_reason", None)
+        if reader is None:
+            return None
+        try:
+            value = reader() if callable(reader) else reader
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail
+            return None
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return value.strip()
+
+    def _num_predict(self) -> Optional[int]:
+        """The configured generation budget, when the provider exposes one.
+
+        Read defensively, for the same reason the finish reason is: the
+        provider contract does not require it, so its absence is normal
+        and must never fail a generation.
+        """
+
+        reader = getattr(self._provider, "num_predict", None)
+        if reader is None:
+            return None
+        try:
+            value = reader() if callable(reader) else reader
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
     def attach_steam_retriever(
         self, retriever: Optional["SteamPayloadRetrieverLike"]
     ) -> None:
@@ -174,12 +238,33 @@ class DescriptionTranslationService:
         self._steam_retriever = retriever
 
     def generate(
-        self, request: GenerateDescriptionRequest
+        self,
+        request: GenerateDescriptionRequest,
+        cancel_event: Optional[threading.Event] = None,
     ) -> GenerateDescriptionResponse:
         """Produce a translated description for the given request.
 
         Raises a domain exception on failure. A failure is **never**
         returned as a partial response: the two are kept strictly apart.
+
+        ── The cancellation seam ─────────────────────────────────────────
+        The ``cancel_event`` is an **optional** cancellation signal. It
+        is checked at every boundary the service controls:
+
+        * before the Steam retrieval, so a cancelled request never
+          starts a network call;
+        * before the provider call, so a cancelled request never starts
+          a generation;
+        * and it is handed to the provider itself, so the generation can
+          be aborted **while the model is working** rather than only
+          after it has finished.
+
+        A cancellation raises
+        :class:`app.errors.GenerationCancelledError`. It is never
+        converted into an ordinary provider failure, and it is never
+        returned as a partial response: a cancelled generation produced
+        no description, and saying otherwise would be a lie the caller
+        would act on.
         """
 
         if not self._settings.ai_generation_enabled:
@@ -191,6 +276,8 @@ class DescriptionTranslationService:
             raise MissingOllamaConfigError(
                 "The Ollama provider is not fully configured on this server."
             )
+
+        self._raise_if_cancelled(cancel_event)
 
         warnings: List[DescriptionWarning] = []
         retrieved_at = _utc_now_iso()
@@ -218,6 +305,8 @@ class DescriptionTranslationService:
                     "steam_retrieval_failed app_id=%s", request.steam_app_id
                 )
                 raise
+
+        self._raise_if_cancelled(cancel_event)
 
         # ── Deterministic facts ───────────────────────────────────────
         # The deterministic fact mapping, applied to the same payload.
@@ -259,9 +348,15 @@ class DescriptionTranslationService:
             # empty description would be worse than saying so. This is a
             # controlled HTTP error, not a warning-bearing success, so
             # no warning code describes it.
-            raise SteamRetrievalError(
+            #
+            # The condition is **permanent**: Steam answered, the App ID
+            # resolved and the identity check passed, but the app
+            # publishes no description to translate. Retrying cannot
+            # change that, so it carries its own public code
+            # (``steam_no_description``) rather than sharing the
+            # transient ``steam_unavailable`` code.
+            raise SteamNoDescriptionError(
                 "The Steam app did not publish a translatable description.",
-                outcome="no_description",
             )
 
         # The sufficiency assessment is made on the **source**, before
@@ -273,8 +368,17 @@ class DescriptionTranslationService:
         warnings.extend(_source_warnings(selection, sufficiency))
 
         # ── Prompt ────────────────────────────────────────────────────
+        #
+        # The prompt receives the selected description text and the task
+        # instructions, and nothing else. The product name is
+        # deliberately NOT passed: it was used above for the Steam
+        # title-identity check, which happens outside the model, and
+        # handing it to the prompt builder as well would give the model
+        # a structured product field that the translation does not need.
+        # The same holds for the App ID, the release date, the platform
+        # list and the system requirements: they are deterministic facts
+        # carried on the response, never model input.
         system_prompt, user_prompt = build_prompts(
-            product_name=request.product_name,
             selection=selection,
             min_target_words=self._settings.min_target_words,
             max_target_words=self._settings.max_target_words,
@@ -288,13 +392,20 @@ class DescriptionTranslationService:
         )
 
         # ── Provider ──────────────────────────────────────────────────
+        self._raise_if_cancelled(cancel_event)
+
         started = time.monotonic()
         try:
-            raw_payload = self._provider.generate_structured(
+            raw_payload = self._call_provider(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                json_schema=PROVIDER_JSON_SCHEMA,
+                cancel_event=cancel_event,
             )
+        except GenerationCancelledError:
+            # A cancellation is not a provider failure. It is re-raised
+            # unchanged so the route layer can report it as a
+            # cancellation — HTTP 499 — rather than as an outage.
+            raise
         except ProviderError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -306,12 +417,34 @@ class DescriptionTranslationService:
             ) from exc
         duration_ms = int((time.monotonic() - started) * 1000)
 
+        # A cancellation that landed while the provider was working must
+        # not produce a result.
+        self._raise_if_cancelled(cancel_event)
+
         draft = self._parse_draft(raw_payload)
 
         # ── Deterministic measurement ─────────────────────────────────
         text = draft.description.text
         word_count = count_words(text)
         if word_count > self._settings.max_description_words:
+            # The ceiling check is a rejection, and it is the one
+            # invalid-output path that used to be completely silent. It
+            # is now recorded with safe metadata only: the word count
+            # that breached the ceiling, the ceiling itself, and the
+            # finish reason the provider reported.
+            #
+            # The *text* is never logged — only its measured size. The
+            # diagnostic therefore says how large the rejected
+            # translation was, never what it said.
+            logger.warning(
+                "provider_output_over_ceiling word_count=%s max_description_words=%s "
+                "provider=ollama model_id=%s finish_reason=%s num_predict=%s",
+                word_count,
+                self._settings.max_description_words,
+                self._provider.model_id,
+                self._finish_reason() or "unknown",
+                self._num_predict() if self._num_predict() is not None else "unknown",
+            )
             raise InvalidProviderOutputError(
                 f"provider output exceeds the "
                 f"{self._settings.max_description_words}-word maximum"
@@ -357,6 +490,21 @@ class DescriptionTranslationService:
                     field_path="description",
                 )
             )
+
+        # ── Deterministic output-quality assessment ──────────────────
+        #
+        # Two advisory checks on the **text the model returned**:
+        # whether it looks Vietnamese, and whether it is mechanically
+        # padded. Both are statements about the output, and they are
+        # kept apart from the source-sufficiency warnings above.
+        #
+        # They are **advisory only**. The text is never modified,
+        # shortened or rejected on their account: the description is
+        # delivered exactly as the model returned it, and the warning
+        # is the only thing that changes. A detector failure must not
+        # cost the caller an otherwise valid draft, so the whole block
+        # is shielded.
+        warnings.extend(_output_quality_warnings(text, selection.source_text))
 
         # ── Deterministic Steam facts ─────────────────────────────────
         release_date = ReleaseDate()
@@ -429,12 +577,100 @@ class DescriptionTranslationService:
                 model_id=self._provider.model_id,
                 prompt_version=PROMPT_VERSION,
                 duration_ms=duration_ms,
+                finish_reason=self._finish_reason(),
                 generated_at=_utc_now_iso(),
             ),
             retrieved_at=retrieved_at,
         )
 
+    # ── Provider invocation ──────────────────────────────────────────
+
+    def _call_provider(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        cancel_event: Optional[threading.Event],
+    ) -> Dict[str, Any]:
+        """Call the provider, passing the cancellation signal if it can.
+
+        The ``cancel_event`` is an **optional** part of the provider
+        contract: the contract was widened, never narrowed, so a
+        provider that predates it — or a test double that was written
+        against the older signature — is still a valid implementation.
+
+        Such a provider cannot abort the upstream generation, but it
+        must not fail with a ``TypeError`` either. The event is
+        therefore passed only when the callable actually accepts it,
+        and the cancellation still takes effect at every boundary the
+        service controls: before the retrieval, before the call and
+        after the call.
+
+        The inspection is defensive on purpose. A provider whose
+        signature cannot be read is called **without** the event: a
+        broken ``__signature__`` must never cost the caller a
+        translation.
+        """
+
+        kwargs: Dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "json_schema": PROVIDER_JSON_SCHEMA,
+        }
+
+        if cancel_event is not None and self._provider_accepts_cancel_event():
+            kwargs["cancel_event"] = cancel_event
+
+        return self._provider.generate_structured(**kwargs)
+
+    def _provider_accepts_cancel_event(self) -> bool:
+        """Report whether the provider accepts a ``cancel_event``.
+
+        The check is made against the callable's signature. When the
+        signature cannot be inspected the answer is ``False``: the
+        event is then simply not passed, and the generation is
+        cancelled at the service's own boundaries instead.
+        """
+
+        import inspect
+
+        try:
+            parameters = inspect.signature(
+                self._provider.generate_structured
+            ).parameters
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return False
+
+        for name, parameter in parameters.items():
+            if name == "cancel_event":
+                return True
+            if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+                # ``**kwargs`` accepts the event as well.
+                return True
+
+        return False
+
     # ── Parsing ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
+        """Abort the generation when the cancellation event is set.
+
+        The event is optional. When it is absent the generation runs to
+        its conclusion exactly as it did before.
+
+        The raised error is
+        :class:`app.errors.GenerationCancelledError`, never an ordinary
+        provider failure: the upstream was not unhealthy, and a caller
+        that treated a cancellation as an outage would retry a
+        generation nobody asked for.
+        """
+
+        if cancel_event is not None and cancel_event.is_set():
+            logger.warning("generation_cancelled")
+            raise GenerationCancelledError(
+                "The generation was cancelled before it completed."
+            )
 
     @staticmethod
     def _parse_draft(raw_payload: Dict[str, Any]) -> DescriptionTranslationDraft:
@@ -511,6 +747,92 @@ def _source_warnings(
                 field_path="description_source",
             )
         )
+    return warnings
+
+
+def _output_quality_warnings(
+    text: str,
+    source_text: str,
+) -> List[DescriptionWarning]:
+    """Return the advisory warnings the translated text produced.
+
+    Both checks are **advisory**. They never reject, modify, truncate or
+    discard the generated text: the description is delivered exactly as
+    the model returned it, and these warnings are the only thing that
+    changes.
+
+    Neither check says anything about factual accuracy. A description can
+    pass both and still be a poor translation; a description can fail one
+    and still be perfectly good. They are mechanical signals for an
+    administrator, not a verdict.
+
+    The whole block is shielded. A detector that raises on an unexpected
+    input must not cost the caller an otherwise valid draft, so a
+    failure is logged and the checks simply stay silent.
+    """
+
+    warnings: List[DescriptionWarning] = []
+
+    try:
+        language = assess_language(text)
+    except Exception as exc:  # noqa: BLE001
+        # A detector failure is never the caller's problem: the
+        # description is still valid and is still delivered.
+        logger.warning(
+            "output_language_assessment_failed error_type=%s",
+            type(exc).__name__,
+        )
+        language = None
+
+    if language is not None and language.sufficient and not language.is_vietnamese:
+        warnings.append(
+            DescriptionWarning(
+                code="output_language_unverified",
+                severity="warning",
+                message=(
+                    f"Only {language.diacritic_ratio:.0%} of the "
+                    f"{language.token_count} words in the translation carry a "
+                    "Vietnamese diacritic, below the "
+                    f"{LANGUAGE_DIACRITIC_THRESHOLD:.0%} threshold this "
+                    "heuristic expects from Vietnamese prose. The text may "
+                    "be untranslated or only partly translated. It was "
+                    "delivered unchanged and was not rejected; a "
+                    "deterministic check of diacritics cannot confirm "
+                    "anything about the translation's accuracy."
+                ),
+                field_path="description",
+            )
+        )
+
+    try:
+        repetition = assess_repetition(text, source_text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "output_repetition_assessment_failed error_type=%s",
+            type(exc).__name__,
+        )
+        repetition = None
+
+    if repetition is not None and repetition.is_repetitive:
+        warnings.append(
+            DescriptionWarning(
+                code="output_repetition_detected",
+                severity="warning",
+                message=(
+                    f"The translation shows mechanical repetition "
+                    f"({repetition.reason}): "
+                    f"{repetition.near_duplicate_mass:.0%} of its tokens sit "
+                    "in near-duplicate sentences, "
+                    f"{repetition.repeated_ngram_ratio:.0%} of its 4-grams are "
+                    f"repeated, and {repetition.copied_mass:.0%} of its tokens "
+                    "are copied from the English source. The text was "
+                    "delivered unchanged and was not rejected; please "
+                    "review it before publishing."
+                ),
+                field_path="description",
+            )
+        )
+
     return warnings
 
 

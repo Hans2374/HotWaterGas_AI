@@ -11,15 +11,12 @@ One contract exists:
     parsed, schema-shaped mapping. Schema-constrained output is
     *structural* assistance only — it guarantees the shape of the
     document, never the truth of its contents.
-
-The legacy free-text ``DescriptionProvider`` contract, which the
-removed Gemini-backed pipeline used, is gone: no retained route asks
-a provider for an unstructured description string.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Protocol, runtime_checkable
+import threading
+from typing import Any, Dict, Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -42,8 +39,30 @@ class StructuredProvider(Protocol):
         system_prompt: str,
         user_prompt: str,
         json_schema: Dict[str, Any],
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
-        """Return the parsed structured payload, or raise a domain error."""
+        """Return the parsed structured payload, or raise a domain error.
+
+        Parameters
+        ----------
+        system_prompt, user_prompt, json_schema:
+            The request. Unchanged.
+        cancel_event:
+            An **optional** cancellation signal.
+
+            When it is supplied, the provider MUST stop the underlying
+            upstream work as promptly as its transport allows and MUST
+            raise :class:`app.errors.GenerationCancelledError` rather
+            than any other error.
+
+            The parameter is optional and keyword-only with a default
+            of ``None``, so an existing provider that does not accept
+            it is still a valid implementation of this protocol: the
+            contract is widened, never narrowed. A provider that
+            ignores the event is **not** wrong — it simply cannot
+            abort the upstream request, and the cancellation then
+            takes effect at the next boundary the service controls.
+        """
         ...
 
 

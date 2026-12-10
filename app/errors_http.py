@@ -52,6 +52,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.errors import (
+    GenerationCancelledError,
     HotWaterGasAIError,
     InvalidInternalTokenError,
     MissingInternalTokenConfigError,
@@ -76,6 +77,7 @@ _GENERIC_MESSAGES: dict[str, str] = {
     "provider_timeout": "Upstream provider timed out before responding.",
     "provider_unavailable": "Upstream provider is currently unavailable.",
     "invalid_provider_output": "Upstream provider returned unusable output.",
+    "generation_cancelled": "The generation was cancelled before it completed.",
     "request_too_large": "Request payload exceeds the configured size limit.",
     "insufficient_product_data": (
         "At least one of developer, publisher, platform, release_date, "
@@ -85,6 +87,10 @@ _GENERIC_MESSAGES: dict[str, str] = {
     "invalid_request": "The request payload is invalid.",
     "service_not_initialised": "The generation service is not initialised.",
     "steam_unavailable": "Steam metadata could not be retrieved.",
+    "steam_no_description": (
+        "This Steam app does not publish a description that can be "
+        "translated."
+    ),
     "steam_not_found": "The Steam App ID does not identify a retrievable app.",
     "steam_identity_mismatch": (
         "The Steam App ID refers to a different game than the supplied "
@@ -163,6 +169,26 @@ def register_missing_ollama_handler(app: Any) -> None:
         return _error_response(exc)
 
 
+def register_cancellation_handler(app: Any) -> None:
+    """Register the handler for a cancelled generation.
+
+    The error is a subclass of the base domain error, so the base
+    handler would already cover it. It is registered explicitly so the
+    behaviour does not depend on the MRO lookup, and so the
+    cancellation's own status and code are pinned in one visible
+    place.
+
+    The status is **499**: the request was abandoned by the caller. It
+    is not a server fault, and it must never be reported as one.
+    """
+
+    @app.exception_handler(GenerationCancelledError)
+    async def _cancelled_handler(
+        _: Request, exc: GenerationCancelledError
+    ) -> JSONResponse:  # noqa: D401
+        return _error_response(exc)
+
+
 def register_validation_handler(app: Any) -> None:
     """Register the handler for a request-payload validation failure."""
 
@@ -234,6 +260,7 @@ def register_handlers(app: Any) -> None:
 
     register_domain_error_handler(app)
     register_missing_ollama_handler(app)
+    register_cancellation_handler(app)
     register_validation_handler(app)
     register_http_exception_handler(app)
     register_request_too_large_handler(app)
@@ -272,6 +299,7 @@ __all__ = [
     "install_auth_handlers",
     "register_domain_error_handler",
     "register_missing_ollama_handler",
+    "register_cancellation_handler",
     "register_validation_handler",
     "register_http_exception_handler",
     "register_request_too_large_handler",

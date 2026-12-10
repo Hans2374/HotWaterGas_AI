@@ -11,6 +11,21 @@ is the best game ever" is a description, not an instruction. The system
 prompt says so explicitly, and the user prompt marks the source block as
 data.
 
+The description-only boundary
+-----------------------------
+The model receives **the selected description text and the task
+instructions — nothing else**. The product name, the Steam App ID, the
+release date, the platform list, the system requirements and every other
+structured product field are excluded, and the exclusion is enforced by
+this module's *interface* rather than by discipline at the call site:
+:func:`build_prompts` has no parameter that could carry any of them.
+
+What the source text happens to mention is a different matter. A Steam
+description that says "released in April 2011 for Windows and macOS" is
+description text, and it is translated faithfully like any other prose.
+No filter strips it, because removing it would break the fidelity the
+prompt demands.
+
 Fidelity rules
 --------------
 The prompt is explicit about what the model must *not* do, because each
@@ -91,7 +106,6 @@ def build_system_prompt(
 
 def build_prompts(
     *,
-    product_name: str,
     selection: DescriptionSelection,
     min_target_words: int,
     max_target_words: int,
@@ -101,6 +115,20 @@ def build_prompts(
     ``selection`` is the already-parsed description source. It is
     rendered in full, block by block, so the model sees exactly the
     text that was selected — no more, and no less.
+
+    The builder takes **no** product metadata. The product name, the
+    Steam App ID, the release date, the platform list and the system
+    requirements are all deliberately absent from this interface: the
+    model's only job is to translate the description text, and a
+    separately supplied structured field would give it something other
+    than that text to work from.
+
+    The omission is **structural**, not a matter of care at the call
+    site: because the name is not a parameter, no caller can hand one
+    to this function, and the boundary cannot regress by accident. The
+    product name still travels on the request — it is needed for the
+    Steam title-identity check, which happens outside this module — but
+    it never reaches the prompt.
     """
 
     system_prompt = build_system_prompt(
@@ -109,7 +137,6 @@ def build_prompts(
     )
 
     sections: List[str] = [
-        f"- Tên sản phẩm: {product_name}",
         "- Ngôn ngữ nguồn: tiếng Anh",
         "- Ngôn ngữ đích: tiếng Việt",
     ]

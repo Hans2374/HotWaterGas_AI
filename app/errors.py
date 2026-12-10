@@ -169,6 +169,43 @@ class RequestTooLargeError(HotWaterGasAIError):
     public_code = "request_too_large"
 
 
+# ── Cancellation ───────────────────────────────────────────────────────────
+
+
+class GenerationCancelledError(HotWaterGasAIError):
+    """The generation was cancelled before it produced a result.
+
+    HTTP 499 — the client went away, or the request was cancelled
+    deliberately. The status is Nginx's non-standard "client closed
+    request": it is not part of the successful range and it is not a
+    server fault, so it must never be confused with an upstream
+    failure.
+
+    ── Why this is its own error and not a provider failure ───────────────
+    A cancelled generation is **not** a failed generation. The two
+    differ in three ways that matter to every caller:
+
+    * the *cause* is the caller's intent, not the provider's health;
+    * the *outcome* is not "the upstream could not produce a
+      description", so it must not be classified as a retryable
+      upstream outage — retrying would start a generation nobody
+      wants;
+    * the *message* must never claim the provider failed, because the
+      provider may well have been perfectly healthy.
+
+    Classifying it as an ordinary provider failure is what makes a
+    cancelled job look like a failed one, and it is why the .NET
+    worker must be able to tell the two apart.
+    """
+
+    http_status = 499
+    public_code = "generation_cancelled"
+
+    def __init__(self, message: str = "", *, outcome: str = "cancelled") -> None:
+        super().__init__(message or self.__class__.__name__)
+        self.outcome = outcome
+
+
 # ── Steam retrieval ───────────────────────────────────────────────────────
 #
 # Steam retrieval is an **optional enrichment** of the draft. A Steam
@@ -210,6 +247,30 @@ class SteamNotFoundError(HotWaterGasAIError):
     public_code = "steam_not_found"
 
     def __init__(self, message: str = "", *, outcome: str = "not_found") -> None:
+        super().__init__(message or self.__class__.__name__)
+        self.outcome = outcome
+
+
+class SteamNoDescriptionError(HotWaterGasAIError):
+    """The Steam app resolves, but publishes no usable description.
+
+    This is a **permanent** condition, not a transport failure. The
+    Steam store answered, the App ID resolved to a real app, and the
+    identity check passed — the app simply has no description text to
+    translate. Retrying cannot change that: the description is either
+    published by Steam or it is not.
+
+    It therefore carries its **own** public code, ``steam_no_description``,
+    distinct from ``steam_unavailable``. Sharing that code with the
+    genuinely transient Steam failures would make this condition
+    indistinguishable from them, and a caller could not tell "Steam is
+    having a bad day" apart from "this game has nothing to translate".
+    """
+
+    http_status = 502
+    public_code = "steam_no_description"
+
+    def __init__(self, message: str = "", *, outcome: str = "no_description") -> None:
         super().__init__(message or self.__class__.__name__)
         self.outcome = outcome
 
