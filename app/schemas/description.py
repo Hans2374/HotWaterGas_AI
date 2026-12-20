@@ -103,10 +103,32 @@ WarningSeverity = Literal["info", "warning"]
 #:     failed. The draft is never truncated to fit.
 #: ``source_block_dropped``
 #:     At least one source block did not fit inside the source budget.
+#: ``output_language_unverified``
+#:     The translated text does not look sufficiently Vietnamese. A
+#:     statement about the **output**, measured on the text itself and
+#:     never on the source. It is emitted when a deterministic heuristic
+#:     finds too few Vietnamese diacritics in the translation, which is
+#:     what an untranslated or only partly translated passage looks
+#:     like. It is **advisory**: the translation is still a faithful
+#:     rendering of whatever the model returned, and the description is
+#:     still delivered.
+#:
+#:     This code does **not** mean the text was checked and found to be
+#:     a different language. It means the text could not be confirmed as
+#:     Vietnamese by a cheap deterministic signal. A perfectly good
+#:     Vietnamese translation can carry this warning; an English passage
+#:     can, in principle, evade it.
+#: ``output_repetition_detected``
+#:     The translated text shows substantial mechanical repetition:
+#:     near-duplicate sentences, repeated phrase patterns, or a passage
+#:     copied verbatim from the English source. A statement about the
+#:     **output**, measured on the text itself. It is **advisory**: the
+#:     description is delivered unchanged, and the administrator decides
+#:     whether it is usable.
 #:
 #: There is deliberately **no** ``source_missing`` code. The
 #: no-description path is a controlled HTTP error (a 502 with the
-#: ``steam_unavailable`` code), not a successful response, so a warning
+#: ``steam_no_description`` code), not a successful response, so a warning
 #: code for it could never appear in a delivered body. A code a
 #: consumer can never observe is a code a consumer cannot rely on.
 WARNING_CODES: tuple[str, ...] = (
@@ -115,6 +137,8 @@ WARNING_CODES: tuple[str, ...] = (
     "translation_below_target",
     "description_over_ceiling",
     "source_block_dropped",
+    "output_language_unverified",
+    "output_repetition_detected",
 )
 
 

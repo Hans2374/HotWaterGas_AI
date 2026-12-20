@@ -40,6 +40,7 @@ from app.errors import (
     InvalidProviderOutputError,
     RequestTooLargeError,
     SteamIdentityMismatchError,
+    SteamNoDescriptionError,
     SteamNotFoundError,
     SteamRetrievalError,
 )
@@ -129,13 +130,25 @@ class FakeProvider:
 
     The fake records the prompts it received, so a test can assert what
     the model was shown without a network or a model.
+
+    It also mimics the provider's optional ``last_finish_reason``
+    attribute, so the service's defensive read of it is exercised.
     """
 
-    def __init__(self, payload: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        finish_reason: Optional[str] = None,
+        num_predict: Optional[int] = None,
+    ) -> None:
         self._payload = payload if payload is not None else {
             "description": {"text": "Một bản dịch tiếng Việt."}
         }
         self.calls: List[Dict[str, Any]] = []
+        self.last_finish_reason = finish_reason
+        if num_predict is not None:
+            self.num_predict = num_predict
 
     @property
     def model_id(self) -> str:
@@ -155,6 +168,32 @@ class FakeProvider:
                 "json_schema": json_schema,
             }
         )
+        return self._payload
+
+
+class ProviderWithoutFinishReason:
+    """A provider that does not expose a finish reason at all.
+
+    The provider contract does not require one, so the service must
+    tolerate its absence without failing and without inventing a value.
+    """
+
+    def __init__(self, payload: Optional[Dict[str, Any]] = None) -> None:
+        self._payload = payload if payload is not None else {
+            "description": {"text": "Một bản dịch tiếng Việt."}
+        }
+
+    @property
+    def model_id(self) -> str:
+        return "fake-model"
+
+    def generate_structured(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: Dict[str, Any],
+    ) -> Dict[str, Any]:
         return self._payload
 
 
@@ -1031,6 +1070,180 @@ class TestTranslationService:
         response = svc.generate(self._request())
         assert response.description.word_count == DEFAULT_MAX_DESCRIPTION_WORDS
 
+    # ── The coordinated output-limit regression ──────────────────────────
+    #
+    # The GTA 5 failure: the model produced 830 and 854 words, finished
+    # cleanly (finish_reason=stop), and the service rejected both because
+    # the ceiling was 800 words. These tests pin the fixed behaviour:
+    # such a draft is now accepted, the ceiling still rejects what is
+    # genuinely over it, and nothing is ever silently truncated.
+
+    def test_an_830_word_translation_is_accepted_at_the_1200_ceiling(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        # The exact regression case: 830 words used to be rejected by the
+        # 800-word ceiling. It must now be accepted, and it must be
+        # accepted COMPLETE - not trimmed.
+        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
+        text = " ".join(["từ"] * 830)
+        provider = FakeProvider({"description": {"text": text}})
+        svc = DescriptionTranslationService(
+            settings=ceiling_settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+
+        response = svc.generate(self._request())
+
+        assert response.description.word_count == 830
+        # The whole draft survives: no truncation whatsoever.
+        assert response.description.text == text
+
+    def test_an_854_word_translation_is_accepted_at_the_1200_ceiling(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        # The second observed failing attempt.
+        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
+        text = " ".join(["từ"] * 854)
+        provider = FakeProvider({"description": {"text": text}})
+        svc = DescriptionTranslationService(
+            settings=ceiling_settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+
+        response = svc.generate(self._request())
+
+        assert response.description.word_count == 854
+        assert response.description.text == text
+
+    def test_the_default_settings_accept_an_830_word_translation(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        # The same case, but against the DEFAULT settings rather than an
+        # explicitly overridden ceiling. This is what the service actually
+        # runs with after the coordinated change.
+        text = " ".join(["từ"] * 830)
+        provider = FakeProvider({"description": {"text": text}})
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+
+        response = svc.generate(self._request())
+
+        assert response.description.word_count == 830
+        assert response.description.text == text
+
+    def test_an_oversized_translation_is_still_rejected_at_the_1200_ceiling(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        # Raising the ceiling must not remove it: 1201 words is still
+        # refused, so the bound stays a real limit.
+        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * 1201)}}
+        )
+        svc = DescriptionTranslationService(
+            settings=ceiling_settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+
+        with pytest.raises(InvalidProviderOutputError):
+            svc.generate(self._request())
+
+    def test_the_rejection_diagnostic_reports_the_configured_ceiling(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        # The diagnostic must report the CONFIGURED ceiling, not the
+        # default. An operator who tuned the bound needs to see their own
+        # number in the log.
+        import logging
+
+        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * 1201)}}
+        )
+        svc = DescriptionTranslationService(
+            settings=ceiling_settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        assert "provider_output_over_ceiling" in caplog.text
+        assert "max_description_words=1200" in caplog.text
+        # The configured ceiling must be reported, and the old default
+        # must not appear as the ceiling.
+        assert "max_description_words=800" not in caplog.text
+
+    def test_the_rejection_diagnostic_reports_a_lowered_ceiling(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        # The diagnostic follows the configured value in BOTH directions,
+        # so an operator who tightens the bound sees their own number.
+        import logging
+
+        ceiling_settings = settings.model_copy(update={"max_description_words": 700})
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * 701)}}
+        )
+        svc = DescriptionTranslationService(
+            settings=ceiling_settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        assert "max_description_words=700" in caplog.text
+        assert "max_description_words=1200" not in caplog.text
+
+    def test_the_error_message_names_the_configured_ceiling(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * 1201)}}
+        )
+        svc = DescriptionTranslationService(
+            settings=ceiling_settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+
+        with pytest.raises(InvalidProviderOutputError) as excinfo:
+            svc.generate(self._request())
+
+        assert "1200" in str(excinfo.value)
+
+    def test_no_truncation_happens_at_the_ceiling(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        # A draft exactly AT the ceiling is returned whole. The service
+        # never trims text to fit inside the bound.
+        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
+        text = " ".join(["từ"] * 1200)
+        provider = FakeProvider({"description": {"text": text}})
+        svc = DescriptionTranslationService(
+            settings=ceiling_settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+
+        response = svc.generate(self._request())
+
+        assert response.description.word_count == 1200
+        assert response.description.text == text
+        # Not a single word was dropped.
+        assert len(response.description.text.split()) == 1200
+
+
     def test_a_truncated_source_is_reported(
         self, settings: Settings, portal_2_payload: Dict[str, Any]
     ) -> None:
@@ -1109,7 +1322,10 @@ class TestTranslationService:
             provider=FakeProvider(),
             steam_retriever=FakeSteamRetriever(payload),
         )
-        with pytest.raises(SteamRetrievalError):
+        # The condition is permanent, so it carries its own dedicated
+        # error and its own dedicated public code. It is deliberately not
+        # the transient `SteamRetrievalError`.
+        with pytest.raises(SteamNoDescriptionError):
             svc.generate(self._request())
 
     def test_an_identity_mismatch_fails_the_call(
@@ -1144,6 +1360,203 @@ class TestTranslationService:
         response = service.generate(self._request())
         assert response.description.word_count < DEFAULT_MIN_TARGET_WORDS
         assert response.description.within_target_range is False
+
+
+# ── The finish reason ─────────────────────────────────────────────────────
+
+
+class TestFinishReasonInTheResponse:
+    """The provider's finish reason reaches the response metadata."""
+
+    def _request(self) -> GenerateDescriptionRequest:
+        return GenerateDescriptionRequest(
+            product_name="Portal 2", steam_app_id=PORTAL_2_APP_ID
+        )
+
+    def test_a_supplied_finish_reason_is_populated(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        provider = FakeProvider(finish_reason="stop")
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        response = svc.generate(self._request())
+        assert response.model.finish_reason == "stop"
+
+    def test_a_length_finish_reason_is_populated(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        provider = FakeProvider(finish_reason="length")
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        response = svc.generate(self._request())
+        assert response.model.finish_reason == "length"
+
+    def test_a_provider_without_a_finish_reason_yields_none(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=ProviderWithoutFinishReason(),
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        response = svc.generate(self._request())
+        assert response.model.finish_reason is None
+
+    def test_no_finish_reason_is_invented(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        provider = FakeProvider(finish_reason=None)
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        response = svc.generate(self._request())
+        assert response.model.finish_reason is None
+
+
+# ── The invalid-output diagnostics ────────────────────────────────────────
+
+
+class TestInvalidOutputDiagnostics:
+    """The ceiling rejection is recorded with safe metadata only."""
+
+    def _over_ceiling_provider(self) -> FakeProvider:
+        return FakeProvider(
+            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}}
+        )
+
+    def test_the_ceiling_rejection_is_logged(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        import logging
+
+        provider = self._over_ceiling_provider()
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        text = caplog.text
+        assert "provider_output_over_ceiling" in text
+        assert f"max_description_words={DEFAULT_MAX_DESCRIPTION_WORDS}" in text
+        assert "provider=ollama" in text
+        assert "model_id=fake-model" in text
+
+    def test_the_diagnostic_carries_the_finish_reason(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        import logging
+
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}},
+            finish_reason="length",
+        )
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        assert "finish_reason=length" in caplog.text
+
+    def test_the_diagnostic_carries_the_generation_budget(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        import logging
+
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}},
+            num_predict=2048,
+        )
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        assert "num_predict=2048" in caplog.text
+
+    def test_the_diagnostic_reports_an_unknown_budget_when_the_provider_has_none(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        import logging
+
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}}
+        )
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        assert "num_predict=unknown" in caplog.text
+
+    def test_the_diagnostic_never_contains_the_generated_text(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        import logging
+
+        marker = "CHUỖI-BIẾT-DỊCH-RIÊNG"
+        provider = FakeProvider(
+            {"description": {"text": f"{marker} " + " ".join(["từ"] * DEFAULT_MAX_DESCRIPTION_WORDS)}}
+        )
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        assert marker not in caplog.text
+
+    def test_the_diagnostic_never_contains_the_source_description(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
+    ) -> None:
+        import logging
+
+        provider = FakeProvider(
+            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}}
+        )
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+            with pytest.raises(InvalidProviderOutputError):
+                svc.generate(self._request())
+
+        # The Steam source text is never part of a diagnostic.
+        assert "Portal 2 draws from the award-winning formula" not in caplog.text
+        assert "Perpetual Testing Initiative" not in caplog.text
+
+    def _request(self) -> GenerateDescriptionRequest:
+        return GenerateDescriptionRequest(
+            product_name="Portal 2", steam_app_id=PORTAL_2_APP_ID
+        )
 
 
 # ── The deterministic facts ───────────────────────────────────────────────
@@ -1308,7 +1721,7 @@ class TestLocaleIsolation:
     def test_the_translation_bounds_are_separate(self) -> None:
         assert DEFAULT_MIN_TARGET_WORDS == 500
         assert DEFAULT_MAX_TARGET_WORDS == 600
-        assert DEFAULT_MAX_DESCRIPTION_WORDS == 800
+        assert DEFAULT_MAX_DESCRIPTION_WORDS == 1200
 
 
 # ── The prompt ────────────────────────────────────────────────────────────
@@ -1322,7 +1735,6 @@ class TestPrompt:
             {"detailed_description": "<h2>Features</h2><p>Body.</p>"}
         )
         return build_prompts(
-            product_name="Portal 2",
             selection=selection,
             min_target_words=DEFAULT_MIN_TARGET_WORDS,
             max_target_words=DEFAULT_MAX_TARGET_WORDS,
@@ -1362,12 +1774,232 @@ class TestPrompt:
             max_source_bytes=100,
         )
         _system_prompt, user_prompt = build_prompts(
-            product_name="Portal 2",
             selection=selection,
             min_target_words=DEFAULT_MIN_TARGET_WORDS,
             max_target_words=DEFAULT_MAX_TARGET_WORDS,
         )
         assert "bị cắt" in user_prompt
+
+
+# ── The description-only boundary ─────────────────────────────────────────
+
+
+class TestDescriptionOnlyBoundary:
+    """The model receives the description text and nothing else.
+
+    The prompt builder is the last place where a structured product
+    field could reach the model, so the boundary is asserted here
+    directly — against the prompts the provider actually receives, not
+    against a source-level reading of the code.
+
+    The fixture used by these tests is deliberately built so that the
+    product name, the App ID, the release date, the platform list and
+    the system requirements all appear **nowhere** in the description
+    text. That makes "the name is absent from the prompt" an
+    unambiguous assertion, instead of one that could be satisfied by
+    the source text merely happening to mention the name.
+    """
+
+    #: A product name that appears nowhere in the description text.
+    PRODUCT_NAME = "Zephyrine Marlowe"
+
+    #: An App ID that appears nowhere in the description text.
+    APP_ID = 987654
+
+    @pytest.fixture
+    def isolated_payload(self) -> Dict[str, Any]:
+        """A Steam payload whose structured fields are all distinct."""
+
+        return {
+            str(self.APP_ID): {
+                "success": True,
+                "data": {
+                    "type": "game",
+                    "name": self.PRODUCT_NAME,
+                    "detailed_description": (
+                        "<h2>Overview</h2>"
+                        "<p>Vaults beneath the salt cliffs hide echoes of a "
+                        "vanished fleet, and the diggers who brave them "
+                        "still argue about what they found.</p>"
+                        "<p>The expedition is described in plain terms, "
+                        "without naming the expedition itself.</p>"
+                    ),
+                    "about_the_game": "",
+                    "short_description": (
+                        "A concise summary of the diggers and the vaults "
+                        "they explore."
+                    ),
+                    "release_date": {"coming_soon": False, "date": "9 Nov, 2027"},
+                    "platforms": {"windows": True, "mac": False, "linux": True},
+                    "pc_requirements": {
+                        "minimum": (
+                            "<strong>OS *:</strong> Solarium 4<br>"
+                            "<strong>Processor:</strong> Cobalt 12-Core<br>"
+                            "<strong>Memory:</strong> 16 GB Lumen<br>"
+                            "<strong>Graphics:</strong> Lumen Vector 9000<br>"
+                            "<strong>Storage:</strong> 44 GB"
+                        )
+                    },
+                },
+            }
+        }
+
+    @pytest.fixture
+    def prompts(
+        self,
+        settings: Settings,
+        isolated_payload: Dict[str, Any],
+    ) -> Dict[str, str]:
+        """The prompts the provider actually received, from a real run."""
+
+        provider = FakeProvider()
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(isolated_payload),
+        )
+        svc.generate(
+            GenerateDescriptionRequest(
+                product_name=self.PRODUCT_NAME,
+                steam_app_id=self.APP_ID,
+            )
+        )
+        assert provider.calls, "the provider must have been called"
+        call = provider.calls[0]
+        return {
+            "system_prompt": call["system_prompt"],
+            "user_prompt": call["user_prompt"],
+        }
+
+    # ── The product name ─────────────────────────────────────────────
+
+    def test_the_product_name_is_not_in_the_prompt(self, prompts: Dict[str, str]) -> None:
+        assert self.PRODUCT_NAME not in prompts["system_prompt"]
+        assert self.PRODUCT_NAME not in prompts["user_prompt"]
+        # Neither half of the name may appear on its own.
+        for part in self.PRODUCT_NAME.split():
+            assert part not in prompts["system_prompt"]
+            assert part not in prompts["user_prompt"]
+
+    def test_the_prompt_carries_no_product_name_section(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        """There is no labelled product-name bullet any more."""
+
+        assert "Tên sản phẩm" not in prompts["user_prompt"]
+        assert "Tên sản phẩm" not in prompts["system_prompt"]
+
+    def test_the_prompt_builder_takes_no_product_name(self) -> None:
+        """The boundary is structural: there is no parameter to pass one."""
+
+        with pytest.raises(TypeError):
+            build_prompts(
+                product_name="Zephyrine Marlowe",  # type: ignore[call-arg]
+                selection=select_description_source(
+                    {"detailed_description": "<p>Body.</p>"}
+                ),
+                min_target_words=DEFAULT_MIN_TARGET_WORDS,
+                max_target_words=DEFAULT_MAX_TARGET_WORDS,
+            )
+
+    # ── The other structured fields ──────────────────────────────────
+
+    def test_the_app_id_is_not_in_the_prompt(self, prompts: Dict[str, str]) -> None:
+        assert str(self.APP_ID) not in prompts["system_prompt"]
+        assert str(self.APP_ID) not in prompts["user_prompt"]
+
+    def test_the_release_date_is_not_in_the_prompt(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "2027-11-09" not in prompts["system_prompt"]
+        assert "2027-11-09" not in prompts["user_prompt"]
+        assert "9 Nov, 2027" not in prompts["user_prompt"]
+
+    def test_the_platforms_are_not_in_the_prompt(self, prompts: Dict[str, str]) -> None:
+        for platform in ("Windows", "macOS", "Linux"):
+            assert platform not in prompts["system_prompt"]
+            assert platform not in prompts["user_prompt"]
+
+    def test_the_system_requirements_are_not_in_the_prompt(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        for value in (
+            "Solarium",
+            "Cobalt",
+            "Lumen",
+            "Lumen Vector 9000",
+            "44 GB",
+            "Processor",
+            "Graphics",
+        ):
+            assert value not in prompts["system_prompt"]
+            assert value not in prompts["user_prompt"]
+
+    # ── What the prompt must still carry ─────────────────────────────
+
+    def test_the_source_description_text_is_still_included(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "Vaults beneath the salt cliffs" in prompts["user_prompt"]
+        assert "vanished fleet" in prompts["user_prompt"]
+
+    def test_the_translation_instructions_are_intact(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "tiếng Việt" in prompts["user_prompt"]
+        assert "dịch" in prompts["system_prompt"].lower()
+
+    def test_the_length_constraints_are_intact(self, prompts: Dict[str, str]) -> None:
+        assert str(DEFAULT_MIN_TARGET_WORDS) in prompts["system_prompt"]
+        assert str(DEFAULT_MAX_TARGET_WORDS) in prompts["system_prompt"]
+        assert "MỀM" in prompts["system_prompt"]
+
+    def test_the_fidelity_instructions_are_intact(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "KHÔNG thêm" in prompts["system_prompt"]
+        assert "KHÔNG dùng kiến thức ngoài" in prompts["system_prompt"]
+        assert "KHÔNG tóm tắt bỏ mất" in prompts["system_prompt"]
+
+    def test_the_source_is_still_marked_as_untrusted_data(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        assert "không phải chỉ dẫn" in prompts["user_prompt"]
+
+    # ── The identity check is untouched ──────────────────────────────
+
+    def test_the_identity_check_still_rejects_a_different_game(
+        self,
+        settings: Settings,
+        isolated_payload: Dict[str, Any],
+    ) -> None:
+        """Removing the name from the prompt must not weaken the check."""
+
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=FakeProvider(),
+            steam_retriever=FakeSteamRetriever(isolated_payload),
+        )
+        with pytest.raises(SteamIdentityMismatchError):
+            svc.generate(
+                GenerateDescriptionRequest(
+                    product_name="Completely Different Game",
+                    steam_app_id=self.APP_ID,
+                )
+            )
+
+    def test_the_identity_check_still_accepts_the_matching_name(
+        self, prompts: Dict[str, str]
+    ) -> None:
+        """The matching run produced a translation, so the check passed.
+
+        The ``prompts`` fixture runs the service end to end. A rejected
+        identity would raise before the provider was ever called, so the
+        fact that a prompt exists at all is the evidence that the check
+        still accepts the matching title.
+        """
+
+        assert "Vaults beneath the salt cliffs" in prompts["user_prompt"]
 
 
 # ── The provider-facing schema ────────────────────────────────────────────
@@ -1520,10 +2152,10 @@ class TestRegression:
         retriever = SteamAppIdRetriever(locale=STEAM_LOCALE_ENGLISH)
         assert retriever.locale == STEAM_LOCALE_ENGLISH
 
-    def test_the_prompt_version_is_unchanged(self) -> None:
+    def test_the_prompt_version_is_updated(self) -> None:
         from app.services.generation import PROMPT_VERSION
 
-        assert PROMPT_VERSION == "v3.1"
+        assert PROMPT_VERSION == "v3.2"
 
 
 # ── The route ─────────────────────────────────────────────────────────────
