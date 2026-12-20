@@ -212,10 +212,10 @@ async def generate_description(
 
     if not settings.ai_generation_enabled:
         raise GenerationDisabledError()
-    if settings.llm_provider != "ollama":
-        # The contract currently has a single implementation. The
-        # check is explicit so the operator gets a controlled 503
-        # instead of a confusing schema error.
+    if settings.llm_provider not in ("ollama", "groq"):
+        # The contract currently has two implementations. The check is
+        # explicit so the operator gets a controlled 503 instead of a
+        # confusing schema error.
         raise MissingOllamaConfigError()
 
     service = _service(request)

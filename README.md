@@ -114,7 +114,16 @@ and (optionally) a local `.env` file. See `app/config.py` for the full list.
 | --- | --- | --- |
 | `APP_ENV` | `development` | One of `development`, `staging`, `production`. |
 | `AI_GENERATION_ENABLED` | `false` | **Master switch for description generation.** When `false`, every generation route returns HTTP 503 with `code: generation_disabled`. |
-| `LLM_PROVIDER` | `ollama` | Which backend serves generation. `ollama` (local, free) is the only implemented backend. `gemini` is still accepted as a value so an existing deployment's setting stays parseable, but that backend was removed and selecting it fails closed. There is **no automatic fallback** between providers. |
+| `LLM_PROVIDER` | `ollama` | Which backend serves generation. `groq` (hosted GroqCloud) is the production provider; `ollama` (local, free) is the development default. `gemini` is still accepted as a value so an existing deployment's setting stays parseable, but that backend was removed and selecting it fails closed. There is **no automatic fallback** between providers. |
+| `GROQ_API_KEY` | `""` | GroqCloud API key, sent as a bearer token. **Secret** — masked in the settings representation and never logged. Empty by default; when empty and `LLM_PROVIDER=groq`, readiness reports the provider as unconfigured (HTTP 503, `provider_not_configured`) instead of crashing startup. |
+| `GROQ_MODEL_ID` | `""` | GroqCloud model id. Kept in configuration on purpose, never hardcoded in application logic. `openai/gpt-oss-120b` is the recommended initial model. |
+| `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | API root. Change only for a proxy or a test. |
+| `GROQ_REQUEST_TIMEOUT_SECONDS` | `120` | Per-request timeout, 1–600 s. |
+| `GROQ_CONNECT_TIMEOUT_SECONDS` | `5` | TCP connect timeout, 1–60 s. |
+| `GROQ_MODELS_TIMEOUT_SECONDS` | `10` | Timeout for the readiness `/models` probe, 1–60 s. Separate from the generation timeout, and kept under the container healthcheck timeout (20 s). |
+| `GROQ_MAX_TOKENS` | `4096` | Upper bound on generated tokens per call, 1–32768. |
+| `GROQ_TEMPERATURE` | `0.2` | Sampling temperature, 0.0–2.0. |
+| `GROQ_MAX_CONCURRENCY` | `2` | Maximum simultaneous generation calls per process, 1–32. Excess requests are refused with HTTP 429 rather than queued. Per process and in memory: not shared between instances. |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama HTTP API. Keep it on loopback; never point it at a public host. |
 | `OLLAMA_MODEL_ID` | `qwen3:8b` | The local model. The service never silently falls back to a different model. |
 | `OLLAMA_REQUEST_TIMEOUT_SECONDS` | `120` | Per-request timeout, 1–600 s. Local CPU inference is slow, so the default is generous. |
@@ -908,6 +917,26 @@ The generation path is served by a **local** Ollama model, so it incurs
 no per-token cost and calls no external or paid API. The local provider
 maps every upstream status of 400 or above to a `502 provider_unavailable`,
 so an upstream rate limit surfaces as a 502 and never as a 429.
+
+### HTTP 429 has two meanings
+
+The GroqCloud provider is the one exception to the paragraph above: it can
+answer HTTP 429 with `code: rate_limited`. That single status covers two
+different situations, and they are not distinguished on the wire:
+
+* **Groq is throttling the account** — too many requests or tokens for the
+  plan. Waiting helps.
+* **This process has no concurrency capacity** — `GROQ_MAX_CONCURRENCY`
+  (default 2) generations are already in flight, so the new request is
+  refused immediately rather than queued. Here a 429 means *this instance
+  is busy*, not that the account was rate-limited, and an immediate retry
+  will keep failing until one of the in-flight generations finishes.
+
+Both are deliberately the same response, so a client can keep treating 429
+as "retry shortly" without knowing which happened. The distinction is
+recorded in the service log (`groq_rate_limited` versus
+`groq_concurrency_limit_reached`). The limit is per process and in memory:
+it is not shared between instances.
 
 ## What is intentionally NOT implemented yet
 

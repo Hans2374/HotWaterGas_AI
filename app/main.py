@@ -30,7 +30,7 @@ from fastapi import FastAPI
 
 from app import __version__
 from app.config import Settings, get_settings
-from app.errors import MissingOllamaConfigError
+from app.errors import MissingGroqConfigError, MissingOllamaConfigError
 from app.errors_http import register_handlers
 from app.logging_config import configure_logging
 from app.providers import build_structured_provider
@@ -64,7 +64,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         structured_provider = build_structured_provider(settings)
         app.state.structured_provider = structured_provider
-    except MissingOllamaConfigError as exc:
+    except (MissingOllamaConfigError, MissingGroqConfigError) as exc:
         if settings.ai_generation_enabled:
             import logging
 
@@ -132,7 +132,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         __version__,
         settings.app_env,
         settings.ai_generation_enabled,
-        bool(settings.ollama_model_id),
+        # Provider-neutral: reports whether the SELECTED backend has a model
+        # id configured. Naming Ollama's field here would report "false" for
+        # a correctly configured Groq deployment.
+        bool(
+            settings.groq_model_id
+            if settings.llm_provider == "groq"
+            else settings.ollama_model_id
+        ),
         settings.llm_provider,
     )
 
@@ -172,10 +179,14 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="HotWaterGas AI Service",
         version=__version__,
-        # API documentation endpoints are exposed unconditionally.
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        # API documentation is a development aid only. In production the
+        # three endpoints are disabled by passing None, which is FastAPI's
+        # supported way to omit them: an internal service has no reason to
+        # publish its full route and schema inventory to whoever can reach
+        # the host. The gate is APP_ENV, so no extra setting is introduced.
+        docs_url=None if get_settings().is_production else "/docs",
+        redoc_url=None if get_settings().is_production else "/redoc",
+        openapi_url=None if get_settings().is_production else "/openapi.json",
         lifespan=lifespan,
     )
 

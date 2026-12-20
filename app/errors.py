@@ -93,6 +93,18 @@ class MissingOllamaConfigError(HotWaterGasAIError):
     public_code = "provider_not_configured"
 
 
+class MissingGroqConfigError(HotWaterGasAIError):
+    """Raised when generation is enabled but the Groq settings are absent.
+
+    HTTP 503 with the same ``provider_not_configured`` public code as the
+    other providers, so the .NET client's error mapping is unchanged. The
+    message never names which credential is missing.
+    """
+
+    http_status = 503
+    public_code = "provider_not_configured"
+
+
 # ── Provider / upstream ────────────────────────────────────────────────────
 
 

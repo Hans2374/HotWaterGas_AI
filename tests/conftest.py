@@ -42,6 +42,17 @@ _SETTINGS_ENV_KEYS = (
     "OLLAMA_TAGS_TIMEOUT_SECONDS",
     "OLLAMA_NUM_PREDICT",
     "OLLAMA_TEMPERATURE",
+    # The GroqCloud provider settings. Listed for the same reason: a test
+    # that sets one must not leak it into every later test.
+    "GROQ_API_KEY",
+    "GROQ_MODEL_ID",
+    "GROQ_BASE_URL",
+    "GROQ_REQUEST_TIMEOUT_SECONDS",
+    "GROQ_CONNECT_TIMEOUT_SECONDS",
+    "GROQ_MODELS_TIMEOUT_SECONDS",
+    "GROQ_MAX_TOKENS",
+    "GROQ_TEMPERATURE",
+    "GROQ_MAX_CONCURRENCY",
     # The optional Steam enrichment switch. It was missing
     # from this list, so a test that set it leaked the value into every
     # later test that did not clear it.

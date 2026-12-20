@@ -438,9 +438,10 @@ class DescriptionTranslationService:
             # translation was, never what it said.
             logger.warning(
                 "provider_output_over_ceiling word_count=%s max_description_words=%s "
-                "provider=ollama model_id=%s finish_reason=%s num_predict=%s",
+                "provider=%s model_id=%s finish_reason=%s num_predict=%s",
                 word_count,
                 self._settings.max_description_words,
+                self._settings.llm_provider,
                 self._provider.model_id,
                 self._finish_reason() or "unknown",
                 self._num_predict() if self._num_predict() is not None else "unknown",
@@ -455,6 +456,47 @@ class DescriptionTranslationService:
             <= self._settings.max_target_words
         )
         below_target = word_count < self._settings.min_target_words
+
+        # ── Word-count telemetry ──────────────────────────────────────
+        #
+        # The hard ceiling (1200) is deliberately far above the soft target
+        # (500-600), a decision taken while the local qwen3:8b model was the
+        # only provider. It is kept for this migration, and it will be
+        # reassessed once Groq's real output distribution is known: these
+        # two records are what that reassessment will read.
+        #
+        # Only measurements are recorded - the count, the bounds and the
+        # provider. Never the text, a prompt, or a source description.
+        if within_range:
+            logger.info(
+                "description_word_count word_count=%s status=within_target "
+                "min_target_words=%s max_target_words=%s max_description_words=%s "
+                "provider=%s model_id=%s finish_reason=%s",
+                word_count,
+                self._settings.min_target_words,
+                self._settings.max_target_words,
+                self._settings.max_description_words,
+                self._settings.llm_provider,
+                self._provider.model_id,
+                self._finish_reason() or "unknown",
+            )
+        else:
+            # Above the target range but under the ceiling is the case that
+            # matters for the ceiling decision: it is accepted today, and it
+            # is exactly the band that a reduction to 800 would reject.
+            logger.warning(
+                "description_word_count word_count=%s status=%s "
+                "min_target_words=%s max_target_words=%s max_description_words=%s "
+                "provider=%s model_id=%s finish_reason=%s",
+                word_count,
+                "below_target" if below_target else "above_target",
+                self._settings.min_target_words,
+                self._settings.max_target_words,
+                self._settings.max_description_words,
+                self._settings.llm_provider,
+                self._provider.model_id,
+                self._finish_reason() or "unknown",
+            )
 
         description = TranslatedDescription(
             text=text,

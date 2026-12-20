@@ -211,9 +211,15 @@ def evaluate_readiness(
     #
     # Two independent ways the provider can be unconfigured: the
     # selected provider has no implementation, or the provider factory
-    # refused to build one because the base URL or the model id is
-    # empty. Both produce the same public code on the generation route.
-    provider_usable = settings.llm_provider == "ollama" and provider is not None
+    # refused to build one because its credential, base URL or model id
+    # is empty. Both produce the same public code on the generation
+    # route.
+    #
+    # The check is provider-neutral: it asks whether a provider object was
+    # built for the SELECTED backend, not whether that backend is Ollama.
+    # Requiring Ollama here would report a correctly configured Groq
+    # deployment as broken.
+    provider_usable = settings.llm_provider in ("ollama", "groq") and provider is not None
     if provider_usable:
         checks.append(
             ReadinessCheck(

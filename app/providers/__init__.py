@@ -9,17 +9,22 @@ Provider selection
 ------------------
 ``Settings.llm_provider`` chooses the backend:
 
+``groq``
+    The hosted GroqCloud backend. It is the production provider: it
+    requires ``GROQ_API_KEY`` and ``GROQ_MODEL_ID`` and reaches a remote
+    service over HTTPS.
+
 ``ollama``
-    The local, free, offline default. It is the provider used during
-    development and by the test suite. No credential is required and
-    no paid API is called.
+    The local, free, offline provider. It is used during development and
+    by the test suite. No credential is required and no paid API is
+    called.
 
 ``gemini``
     A legacy value that is still accepted so an existing deployment's
     setting does not become unparseable, but the backend behind it has
     been removed. Selecting it fails closed.
 
-There is **no automatic fallback** between the two. A failing provider
+There is **no automatic fallback** between them. A failing provider
 surfaces as a controlled domain error; the service never silently
 switches models or backends.
 """
@@ -28,17 +33,22 @@ from __future__ import annotations
 
 from app.config import Settings
 from app.providers.base import StructuredProvider
+from app.providers.groq import GroqProvider, build_groq_provider
 from app.providers.ollama import OllamaProvider, build_ollama_provider
 
 
 def build_structured_provider(settings: Settings) -> StructuredProvider:
     """Construct the structured provider for the selected backend.
 
-    Only the local Ollama backend implements the structured contract.
-    Any other selection is explicitly unsupported rather than silently
-    downgraded to free-form text: selecting it is an operator error,
-    not a runtime fallback.
+    Exactly one provider is built, and the selection is explicit: an
+    unknown or unimplemented value raises rather than being silently
+    downgraded to another backend. In particular, selecting Groq never
+    falls back to Ollama - a fallback would hide a misconfigured
+    deployment behind a working local server.
     """
+
+    if settings.llm_provider == "groq":
+        return build_groq_provider(settings)
 
     if settings.llm_provider == "ollama":
         return build_ollama_provider(settings)
@@ -53,6 +63,8 @@ def build_structured_provider(settings: Settings) -> StructuredProvider:
 __all__ = [
     "StructuredProvider",
     "OllamaProvider",
+    "GroqProvider",
     "build_ollama_provider",
+    "build_groq_provider",
     "build_structured_provider",
 ]

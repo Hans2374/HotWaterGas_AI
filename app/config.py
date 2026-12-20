@@ -18,16 +18,17 @@ out plainly.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, PlainSerializer, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 AppEnv = Literal["development", "staging", "production"]
 
 # Provider selector. ``ollama`` is the local, free, offline default used
-# during development and tests.
+# during development and tests. ``groq`` is the hosted backend used in
+# production.
 #
 # ``gemini`` is still an accepted *value* so an existing deployment's
 # ``LLM_PROVIDER`` setting does not become an unparseable value, but the
@@ -37,7 +38,36 @@ AppEnv = Literal["development", "staging", "production"]
 # backend. There is deliberately **no** automatic fallback between
 # providers: if the selected provider is unavailable the service fails
 # with a controlled error rather than silently switching models.
-LlmProvider = Literal["ollama", "gemini"]
+LlmProvider = Literal["ollama", "groq", "gemini"]
+
+
+# ── Secret handling ────────────────────────────────────────────────────────
+#
+# A secret is a plain ``str`` at runtime - so ``hmac.compare_digest``,
+# ``.encode()``, ``if not token`` and equality with ``""`` all keep working
+# exactly as before - but it is *masked* whenever the model is serialized.
+#
+# ``repr=False`` removes it from ``repr``, and this serializer rewrites it in
+# ``model_dump()`` and ``model_dump_json()`` (``when_used="always"`` covers
+# both the python and the JSON mode). Masking at the type level is what makes
+# it maintainable: every secret field declared with this alias is protected on
+# every serialization path, including ones added later, instead of relying on
+# a hand-written ``__repr__`` that a new field could silently bypass.
+#
+# The mask is empty for an unset secret, so "not configured" stays
+# distinguishable from "configured" without revealing the value.
+
+
+def _mask_secret(value: str) -> str:
+    """Replace a non-empty secret with a fixed mask."""
+
+    return "***" if value else ""
+
+
+SecretString = Annotated[
+    str,
+    PlainSerializer(_mask_secret, return_type=str, when_used="always"),
+]
 
 
 # Default local Ollama endpoint. Ollama is a local process; the default
@@ -56,6 +86,39 @@ DEFAULT_OLLAMA_REQUEST_TIMEOUT_SECONDS: int = 120
 # Separate, shorter budget for the cheap ``/api/tags`` model-availability
 # probe. The probe must never dominate the request latency budget.
 DEFAULT_OLLAMA_TAGS_TIMEOUT_SECONDS: int = 10
+
+# ── GroqCloud (hosted provider) ────────────────────────────────────────────
+#
+# The production backend. Unlike Ollama it is a remote service, so the
+# timeout budget is dominated by network and queueing rather than by local
+# inference, and no model weights live on this machine.
+
+#: The API root. OpenAI-compatible, so the paths are /chat/completions and
+#: /models beneath it.
+DEFAULT_GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+
+#: Per-request timeout, in seconds. Generous relative to a typical hosted
+#: completion, but bounded: a translation can still emit a long document.
+DEFAULT_GROQ_REQUEST_TIMEOUT_SECONDS: int = 120
+
+#: Upper bound on generated tokens per call. Sized for a full translated
+#: description (the 500-600 word target is roughly 1.5k-2.5k tokens).
+DEFAULT_GROQ_MAX_TOKENS: int = 4096
+
+#: Timeout for the readiness ``/models`` probe, in seconds.
+#:
+#: Kept deliberately short and separate from the generation timeout: the
+#: probe lists models, it does not generate, so a slow answer means the
+#: service is unhealthy rather than busy. It also has to fit inside the
+#: container healthcheck timeout (20 s in the Dockerfile), or the probe
+#: would be killed before it could report a verdict. Ten seconds leaves
+#: room for the connection setup and the HTTP round-trip.
+DEFAULT_GROQ_MODELS_TIMEOUT_SECONDS: int = 10
+
+#: Maximum simultaneous generation calls per process. Two keeps a single
+#: Render instance responsive to an admin who retries while one generation
+#: is in flight, without multiplying the provider's rate-limit exposure.
+DEFAULT_GROQ_MAX_CONCURRENCY: int = 2
 
 # ── English description-translation bounds ─────────────────────────────────
 #
@@ -282,9 +345,101 @@ class Settings(BaseSettings):
         ),
     )
 
-    # ── Internal service auth ──────────────────────────────────────────
-    internal_service_token: str = Field(
+    # ── GroqCloud provider (hosted; the production backend) ───────────
+    #
+    # The API key is a SECRET. It is declared as a SecretString, so it is
+    # masked in repr, model_dump() and model_dump_json(), and it is never
+    # logged. An empty key is a readiness failure when Groq is selected, not
+    # a startup crash: the service must still boot so the operator can see
+    # the readiness verdict.
+    groq_api_key: SecretString = Field(
         default="",
+        repr=False,
+        description=(
+            "GroqCloud API key, sent as a bearer token. Empty by default so "
+            "the service starts without any hosted credential; when empty "
+            "and Groq is selected, readiness reports the provider as "
+            "unconfigured."
+        ),
+    )
+    groq_model_id: str = Field(
+        default="",
+        description=(
+            "GroqCloud model id. Empty by default and never hardcoded in "
+            "application logic: the operator supplies it, so a model "
+            "deprecation is a configuration change, not a code change."
+        ),
+    )
+    groq_base_url: str = Field(
+        default=DEFAULT_GROQ_BASE_URL,
+        description=(
+            "API root for GroqCloud. Overridable so a test or a proxy can "
+            "redirect it; it never carries a credential."
+        ),
+    )
+    groq_request_timeout_seconds: int = Field(
+        default=DEFAULT_GROQ_REQUEST_TIMEOUT_SECONDS,
+        ge=1,
+        le=600,
+        description=(
+            "Per-request timeout for a Groq generation call, in seconds. "
+            "A hosted generation is far faster than local CPU inference, so "
+            "the budget is lower than Ollama's."
+        ),
+    )
+    groq_connect_timeout_seconds: int = Field(
+        default=5,
+        ge=1,
+        le=60,
+        description="TCP connection timeout for the Groq socket, in seconds.",
+    )
+    groq_models_timeout_seconds: int = Field(
+        default=DEFAULT_GROQ_MODELS_TIMEOUT_SECONDS,
+        ge=1,
+        le=60,
+        description=(
+            "Timeout for the readiness /models probe, in seconds. Separate "
+            "from the generation timeout because the probe lists models "
+            "rather than generating, and must finish inside the container "
+            "healthcheck timeout."
+        ),
+    )
+    groq_max_tokens: int = Field(
+        default=DEFAULT_GROQ_MAX_TOKENS,
+        ge=1,
+        le=32768,
+        description=(
+            "Upper bound on tokens generated by a single Groq call, sent as "
+            "max_tokens."
+        ),
+    )
+    groq_temperature: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=2.0,
+        description=(
+            "Sampling temperature for Groq. Kept low so structured drafts are "
+            "close to deterministic."
+        ),
+    )
+    groq_max_concurrency: int = Field(
+        default=DEFAULT_GROQ_MAX_CONCURRENCY,
+        ge=1,
+        le=32,
+        description=(
+            "Maximum simultaneous Groq generation calls in this process. "
+            "Excess requests are refused with HTTP 429 rather than queued. "
+            "The limit is per process and in memory: it is not shared "
+            "between instances."
+        ),
+    )
+
+    # ── Internal service auth ──────────────────────────────────────────
+    # A SECRET, for the same reason as the Groq key: it is a shared
+    # credential, and it must not surface in a dump of the settings.
+    internal_service_token: SecretString = Field(
+        default="",
+        repr=False,
         description=(
             "Shared secret presented by ASP.NET Core via X-Internal-Token. "
             "The service does not enforce it at startup, "
@@ -502,8 +657,9 @@ class Settings(BaseSettings):
         return self.app_env == "production"
 
     def __repr__(self) -> str:  # pragma: no cover - defensive
-        # Never include secret material in repr; this protects logs that
-        # accidentally dump the Settings object.
+        # The two secrets are declared with ``repr=False`` and masked in every
+        # serialized form; they are also listed here explicitly as a fixed
+        # mask, so the output is identical whichever path produced it.
         return (
             "Settings("
             f"app_env={self.app_env!r}, "
@@ -512,6 +668,9 @@ class Settings(BaseSettings):
             f"ollama_base_url={self.ollama_base_url!r}, "
             f"ollama_model_id={self.ollama_model_id!r}, "
             f"ollama_request_timeout_seconds={self.ollama_request_timeout_seconds}, "
+            f"groq_model_id={self.groq_model_id!r}, "
+            f"groq_max_concurrency={self.groq_max_concurrency}, "
+            "groq_api_key='***', "
             "internal_service_token='***'"
             ")"
         )

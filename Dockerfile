@@ -9,9 +9,11 @@
 #   * any GPU runtime or CUDA libraries,
 #   * any secret, token or credential.
 #
-# The inference provider is an **external** dependency. The service
-# reaches it over HTTP through `OLLAMA_BASE_URL`, which must point at a
-# loopback or private-network address. See the README's Docker section.
+# The inference provider is an **external** dependency. In production it is
+# GroqCloud, reached over HTTPS through GROQ_BASE_URL with GROQ_API_KEY.
+# For local development it may be an Ollama server reached through
+# OLLAMA_BASE_URL, which must point at a loopback or private-network
+# address. See the README's Docker section.
 #
 # Build (from the repository root):
 #   docker build -t hotwatergas-ai:local HotWaterGas_AI
@@ -122,7 +124,9 @@ EXPOSE 8000
 # liveness endpoint (`GET /health`).
 #
 # The timeout is 20 seconds because the readiness endpoint's worst case
-# is bounded by the provider's availability probe:
+# is bounded by the provider's availability probe. For a hosted provider
+# (GroqCloud) that is a short HTTPS round-trip; for a local Ollama server
+# it is:
 #
 #     OLLAMA_TAGS_TIMEOUT_SECONDS (default 10 s)
 #   + OLLAMA_CONNECT_TIMEOUT_SECONDS (default 5 s)
