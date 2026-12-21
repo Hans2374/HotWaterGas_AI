@@ -67,13 +67,15 @@ def build_system_prompt(
     min_target_words: int,
     max_target_words: int,
 ) -> str:
-    """Return the system prompt for a given soft target range.
+    """Return the system prompt for a configured target range.
 
-    The target range is a parameter rather than a constant because it is
-    a **soft** bound: it depends on how much source material Steam
-    actually published, and the service reads it from its own
-    configuration. The prompt therefore always states the range the
-    service is actually applying.
+    The target range is a parameter rather than a constant because it
+    depends on how much source material Steam actually published, and
+    the service reads it from its own configuration. The prompt
+    therefore always states the range the service is actually
+    applying. The absolute word maximum is likewise part of the
+    prompt, so the model is told about the limit that the service
+    enforces after generation.
     """
 
     return (
@@ -87,12 +89,20 @@ def build_system_prompt(
         "kỹ thuật hay câu quảng cáo mà nội dung nguồn không có.\n"
         "3. Tuyệt đối KHÔNG dùng kiến thức ngoài để bổ sung chi tiết còn "
         "thiếu. Nếu nguồn không nói thì bản dịch không được nói.\n"
-        "4. Tuyệt đối KHÔNG tóm tắt bỏ mất thông tin có ý nghĩa trong nguồn.\n"
-        f"5. Độ dài mục tiêu là khoảng {min_target_words} đến "
+        "4. Dịch đầy đủ các thông tin có ý nghĩa và liên quan nhất trong "
+        "nguồn, trong khuôn khổ giới hạn từ ở điều 5. KHÔNG tóm tắt bỏ mất "
+        "thông tin có ý nghĩa khi vẫn còn có thể giữ lại trong giới hạn đó; "
+        "nếu nguồn chứa nhiều thông tin hơn mức có thể dịch vừa vặn, hãy "
+        "ưu tiên các chi tiết quan trọng và phù hợp nhất, đồng thời giữ "
+        "nguyên ý nghĩa của nguồn trong khả năng cho phép.\n"
+        f"5. Độ dài mong muốn là khoảng {min_target_words} đến "
         f"{max_target_words} từ (từ được tách bằng khoảng trắng). Đây là "
-        "mục tiêu MỀM, không phải yêu cầu: nếu nguồn không đủ nội dung thì "
-        "hãy trả về bản dịch ngắn hơn và trung thành. TUYỆT ĐỐI không bịa "
-        "thêm nội dung chỉ để đạt độ dài.\n"
+        "mục tiêu MỀM: nếu nguồn không đủ nội dung thì hãy trả về bản dịch "
+        "ngắn hơn và trung thành. Tuyệt đối KHÔNG được vượt quá 1200 từ "
+        "(từ được tách bằng khoảng trắng); đây là giới hạn CỨNG, bắt "
+        "buộc, không phải mục tiêu mềm. TUYỆT ĐỐI không bịa thêm nội dung, "
+        "chi tiết không có trong nguồn hay từ ngữ lấp đầy chỉ để đạt độ "
+        "dài.\n"
         "6. Giữ nguyên cấu trúc: tiêu đề vẫn là tiêu đề, mục danh sách vẫn "
         "là mục danh sách, và thứ tự các đoạn được giữ nguyên.\n"
         "7. Trường 'verification.status' phải là 'unverified'. TUYỆT ĐỐI "
