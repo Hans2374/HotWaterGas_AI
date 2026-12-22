@@ -580,7 +580,7 @@ def _make_response() -> Any:
         model={
             "provider": "ollama",
             "model_id": "fake-model",
-            "prompt_version": "v3.2",
+            "prompt_version": "v3.3",
         },
     )
 

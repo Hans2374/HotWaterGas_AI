@@ -29,8 +29,9 @@ What this module does
   repetition. Every warning is a statement about a well-defined thing:
   the truncation warnings describe the **input**,
   ``source_insufficient`` describes the **source**, and
-  ``translation_below_target``, ``output_language_unverified`` and
-  ``output_repetition_detected`` describe the **output**.
+  ``output_language_unverified`` and ``output_repetition_detected``
+  describe the **output**. Length is measured and recorded, but it is
+  never a warning and never a rejection.
 * Measures the translated text on the server. The model's own word
   count is discarded.
 
@@ -131,7 +132,21 @@ logger = logging.getLogger(__name__)
 #: ``v3.2`` — the product name was removed from the user prompt, so the
 #: model receives the selected description text and the task
 #: instructions only. The product title identity check is unchanged.
-PROMPT_VERSION = "v3.2"
+#:
+#: ``v3.3`` — the fixed word-count target and the 1,200-word ceiling were
+#: removed from the prompt. Length now follows the source.
+PROMPT_VERSION = "v3.3"
+
+#: The finish reasons that mean "the provider stopped because it ran out
+#: of output budget", not because it had finished.
+#:
+#: Groq reports ``length`` and Ollama reports ``length`` as its
+#: ``done_reason`` for the same condition, so the two share one set. Any
+#: other value - ``stop``, ``end_turn``, an unknown string or ``None`` -
+#: is *not* treated as a budget stop: an unrecognised reason must never
+#: be turned into a failure, because the provider contract does not
+#: require any particular vocabulary.
+_OUTPUT_BUDGET_FINISH_REASONS = frozenset({"length"})
 
 #: The JSON Schema sent to the provider. The provider receives exactly
 #: this document, so it doubles as the contract the model is held to.
@@ -380,8 +395,6 @@ class DescriptionTranslationService:
         # carried on the response, never model input.
         system_prompt, user_prompt = build_prompts(
             selection=selection,
-            min_target_words=self._settings.min_target_words,
-            max_target_words=self._settings.max_target_words,
         )
 
         _enforce_provider_input_size(
@@ -421,117 +434,68 @@ class DescriptionTranslationService:
         # not produce a result.
         self._raise_if_cancelled(cancel_event)
 
-        draft = self._parse_draft(raw_payload)
-
-        # ── Deterministic measurement ─────────────────────────────────
-        text = draft.description.text
-        word_count = count_words(text)
-        if word_count > self._settings.max_description_words:
-            # The ceiling check is a rejection, and it is the one
-            # invalid-output path that used to be completely silent. It
-            # is now recorded with safe metadata only: the word count
-            # that breached the ceiling, the ceiling itself, and the
-            # finish reason the provider reported.
-            #
-            # The *text* is never logged — only its measured size. The
-            # diagnostic therefore says how large the rejected
-            # translation was, never what it said.
+        # ── Output-budget termination ────────────────────────────────
+        #
+        # A response that stopped because the provider ran out of output
+        # budget is *incomplete*, even when its JSON happens to be
+        # syntactically valid and parses cleanly. Accepting it would ship
+        # a description that silently ends mid-thought.
+        #
+        # Only an explicitly recognised budget reason fails here. An
+        # unknown or missing reason is not evidence of truncation, so it
+        # is left to the structural checks below.
+        finish_reason = self._finish_reason()
+        if finish_reason is not None and finish_reason in _OUTPUT_BUDGET_FINISH_REASONS:
             logger.warning(
-                "provider_output_over_ceiling word_count=%s max_description_words=%s "
-                "provider=%s model_id=%s finish_reason=%s num_predict=%s",
-                word_count,
-                self._settings.max_description_words,
+                "provider_output_incomplete finish_reason=%s provider=%s "
+                "model_id=%s num_predict=%s",
+                finish_reason,
                 self._settings.llm_provider,
                 self._provider.model_id,
-                self._finish_reason() or "unknown",
                 self._num_predict() if self._num_predict() is not None else "unknown",
             )
             raise InvalidProviderOutputError(
-                f"provider output exceeds the "
-                f"{self._settings.max_description_words}-word maximum"
+                "The provider stopped at its output token limit, so the "
+                "response is incomplete."
             )
-        within_range = (
-            self._settings.min_target_words
-            <= word_count
-            <= self._settings.max_target_words
-        )
-        below_target = word_count < self._settings.min_target_words
 
-        # ── Word-count telemetry ──────────────────────────────────────
+        draft = self._parse_draft(raw_payload)
+
+        # ── Deterministic measurement ─────────────────────────────────
         #
-        # The hard ceiling (1200) is deliberately far above the soft target
-        # (500-600), a decision taken while the local qwen3:8b model was the
-        # only provider. It is kept for this migration, and it will be
-        # reassessed once Groq's real output distribution is known: these
-        # two records are what that reassessment will read.
+        # The word count is measured and recorded, never enforced. There
+        # is no maximum: the length of the description is a consequence
+        # of the source, and the model decides it. The count stays a
+        # measurement so an operator can still see the distribution.
+        text = draft.description.text
+        word_count = count_words(text)
+
+        # ── Output-length telemetry ───────────────────────────────────
         #
-        # Only measurements are recorded - the count, the bounds and the
-        # provider. Never the text, a prompt, or a source description.
-        if within_range:
-            logger.info(
-                "description_word_count word_count=%s status=within_target "
-                "min_target_words=%s max_target_words=%s max_description_words=%s "
-                "provider=%s model_id=%s finish_reason=%s",
-                word_count,
-                self._settings.min_target_words,
-                self._settings.max_target_words,
-                self._settings.max_description_words,
-                self._settings.llm_provider,
-                self._provider.model_id,
-                self._finish_reason() or "unknown",
-            )
-        else:
-            # Above the target range but under the ceiling is the case that
-            # matters for the ceiling decision: it is accepted today, and it
-            # is exactly the band that a reduction to 800 would reject.
-            logger.warning(
-                "description_word_count word_count=%s status=%s "
-                "min_target_words=%s max_target_words=%s max_description_words=%s "
-                "provider=%s model_id=%s finish_reason=%s",
-                word_count,
-                "below_target" if below_target else "above_target",
-                self._settings.min_target_words,
-                self._settings.max_target_words,
-                self._settings.max_description_words,
-                self._settings.llm_provider,
-                self._provider.model_id,
-                self._finish_reason() or "unknown",
-            )
+        # Neutral: every length is reported the same way. There is no
+        # band, no status and no "target" to be inside or outside of,
+        # because there is no target any more.
+        #
+        # Only measurements are recorded - the count, the source-side
+        # count and the provider. Never the text, a prompt, or a source
+        # description.
+        logger.info(
+            "description_word_count word_count=%s source_token_count=%s "
+            "provider=%s model_id=%s finish_reason=%s",
+            word_count,
+            sufficiency.source_tokens,
+            self._settings.llm_provider,
+            self._provider.model_id,
+            self._finish_reason() or "unknown",
+        )
 
         description = TranslatedDescription(
             text=text,
             language="vi",
             word_count=word_count,
-            within_target_range=within_range,
             verification=draft.description.verification,
             evidence_ids=[],
         )
-
-        # The soft target is advisory. A translation that came out
-        # shorter than the target is *reported*, never padded.
-        #
-        # This is an **output** observation. It says nothing about the
-        # source: a model may compress a perfectly adequate source into
-        # fewer tokens, and a model may expand a thin source into more
-        # tokens than the source really supported. The source-side
-        # assessment lives in `sufficiency`, and the two are reported
-        # under separate codes so a consumer can tell them apart.
-        if below_target:
-            warnings.append(
-                DescriptionWarning(
-                    code="translation_below_target",
-                    severity="info",
-                    message=(
-                        f"The translation is {word_count} whitespace-separated "
-                        f"tokens, below the soft target range of "
-                        f"{self._settings.min_target_words}-"
-                        f"{self._settings.max_target_words}. The text is a "
-                        "faithful translation of the supplied source; it was "
-                        "not padded, shortened or rejected."
-                    ),
-                    field_path="description",
-                )
-            )
 
         # ── Deterministic output-quality assessment ──────────────────
         #

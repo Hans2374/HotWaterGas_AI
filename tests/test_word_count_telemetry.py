@@ -1,22 +1,18 @@
-"""Word-count telemetry.
+"""Neutral output-length telemetry.
 
-The 1200-word hard ceiling is kept deliberately during the Groq migration.
-It was raised from 800 while the local qwen3:8b model was the only
-provider, and it will be reassessed once Groq's real output distribution is
-known. These records are what that reassessment will read, so they must:
+There is no word-count target and no word-count ceiling any more: the
+length of a Vietnamese description follows its English source. These
+records are what an operator reads to understand the distribution, so
+they must:
 
-* carry only measurements - a count, the bounds and the provider - never
-  the generated text;
-* distinguish within-target from below-target and above-target;
+* carry only measurements - a count and the provider - never the
+  generated text;
+* report every length the same way, with no band and no status;
 * name the selected provider rather than assuming Ollama.
-
-The ceiling policy itself is pinned by the existing tests in
-``test_description_pipeline.py`` and is not changed here.
 """
 
 from __future__ import annotations
 
-import json
 import json
 import logging
 from pathlib import Path
@@ -24,13 +20,7 @@ from typing import Any, Dict
 
 import pytest
 
-from app.config import (
-    DEFAULT_MAX_DESCRIPTION_WORDS,
-    DEFAULT_MAX_TARGET_WORDS,
-    DEFAULT_MIN_TARGET_WORDS,
-    Settings,
-)
-from app.errors import InvalidProviderOutputError
+from app.config import Settings
 from app.schemas.description import GenerateDescriptionRequest
 from app.services.generation import DescriptionTranslationService
 
@@ -78,59 +68,30 @@ class TestWordCountTelemetry:
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
 
-    @pytest.mark.parametrize("count", [500, 550, 600])
-    def test_within_target_is_recorded(
+    @pytest.mark.parametrize("count", [120, 500, 600, 950, 1200, 2038, 5000])
+    def test_every_length_is_recorded_the_same_way(
         self, count: int, settings: Settings, portal_2_payload: Dict[str, Any],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
+        # No band, no status: the record is identical in shape at every
+        # length, and nothing is rejected.
         service = self._service(
             settings, {"description": {"text": " ".join(["từ"] * count)}}, portal_2_payload
         )
 
         with caplog.at_level(logging.INFO):
-            service.generate(self._request())
-
-        assert f"word_count={count}" in caplog.text
-        assert "status=within_target" in caplog.text
-
-    def test_below_target_is_recorded(
-        self, settings: Settings, portal_2_payload: Dict[str, Any],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        service = self._service(
-            settings, {"description": {"text": " ".join(["từ"] * 300)}}, portal_2_payload
-        )
-
-        with caplog.at_level(logging.INFO):
-            service.generate(self._request())
-
-        assert "word_count=300" in caplog.text
-        assert "status=below_target" in caplog.text
-
-    def test_above_target_but_under_the_ceiling_is_recorded(
-        self, settings: Settings, portal_2_payload: Dict[str, Any],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        # The band a reduction to 800 would reject: the most important one
-        # to count before making that decision.
-        service = self._service(
-            settings, {"description": {"text": " ".join(["từ"] * 950)}}, portal_2_payload
-        )
-
-        with caplog.at_level(logging.INFO):
             response = service.generate(self._request())
 
-        assert "word_count=950" in caplog.text
-        assert "status=above_target" in caplog.text
-        assert "max_description_words=1200" in caplog.text
-        # Accepted, not rejected: the ceiling is unchanged.
-        assert response.description.word_count == 950
+        assert f"word_count={count}" in caplog.text
+        assert "status=" not in caplog.text
+        assert "max_description_words" not in caplog.text
+        assert response.description.word_count == count
 
-    def test_the_over_ceiling_record_names_the_selected_provider(
+    def test_the_record_names_the_selected_provider(
         self, portal_2_payload: Dict[str, Any], caplog: pytest.LogCaptureFixture
     ) -> None:
         # Regression: the record used to hardcode "provider=ollama", which
-        # would misattribute every Groq rejection.
+        # would misattribute every Groq measurement.
         groq_settings = Settings(
             ai_generation_enabled=True,
             llm_provider="groq",
@@ -144,41 +105,35 @@ class TestWordCountTelemetry:
         )
 
         with caplog.at_level(logging.INFO):
-            with pytest.raises(InvalidProviderOutputError):
-                service.generate(self._request())
+            service.generate(self._request())
 
         assert "provider=groq" in caplog.text
         assert "provider=ollama" not in caplog.text
 
-    def test_the_1200_word_ceiling_is_unchanged(self) -> None:
-        # Pinned here as well as in the pipeline tests: this migration must
-        # not move the ceiling or the 500-600 target.
-        assert DEFAULT_MAX_DESCRIPTION_WORDS == 1200
-        assert DEFAULT_MIN_TARGET_WORDS == 500
-        assert DEFAULT_MAX_TARGET_WORDS == 600
+    def test_the_source_length_is_recorded_with_the_output_length(
+        self, settings: Settings, portal_2_payload: Dict[str, Any],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # The pair is what makes a length distribution interpretable.
+        service = self._service(
+            settings, {"description": {"text": " ".join(["từ"] * 700)}}, portal_2_payload
+        )
 
-    def test_the_1200_ceiling_still_accepts_and_rejects(
+        with caplog.at_level(logging.INFO):
+            service.generate(self._request())
+
+        assert "word_count=700" in caplog.text
+        assert "source_token_count=" in caplog.text
+
+    def test_a_2038_word_output_is_accepted_and_recorded(
         self, settings: Settings, portal_2_payload: Dict[str, Any]
     ) -> None:
-        # 1200 is accepted, 1201 is not: the boundary is unchanged.
-        from tests.test_description_pipeline import FakeProvider, FakeSteamRetriever
-
-        request = self._request()
-
-        service = DescriptionTranslationService(
-            settings=settings,
-            provider=FakeProvider({"description": {"text": " ".join(["từ"] * 1200)}}),
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        # The production regression, at the telemetry level.
+        service = self._service(
+            settings, {"description": {"text": " ".join(["từ"] * 2038)}}, portal_2_payload
         )
-        assert service.generate(request).description.word_count == 1200
 
-        service = DescriptionTranslationService(
-            settings=settings,
-            provider=FakeProvider({"description": {"text": " ".join(["từ"] * 1201)}}),
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-        with pytest.raises(InvalidProviderOutputError):
-            service.generate(request)
+        assert service.generate(self._request()).description.word_count == 2038
 
     def test_the_generated_text_is_never_recorded(
         self, settings: Settings, portal_2_payload: Dict[str, Any],
