@@ -259,14 +259,6 @@ class TestTheCommittedTemplate:
 class TestThePythonSide:
     """The Python service must accept both settings from the environment."""
 
-    def test_the_service_accepts_the_ceiling_from_the_environment(
-        self, monkeypatch
-    ) -> None:
-        from app.config import Settings
-
-        monkeypatch.setenv("MAX_DESCRIPTION_WORDS", "1200")
-        assert Settings().max_description_words == 1200
-
     def test_the_service_accepts_the_budget_from_the_environment(
         self, monkeypatch
     ) -> None:
@@ -281,7 +273,8 @@ class TestThePythonSide:
         from app.config import Settings
 
         settings = Settings()
-        assert settings.max_description_words == 1200
         assert settings.ollama_num_predict == 4096
-        assert settings.min_target_words == 500
-        assert settings.max_target_words == 600
+        # The output word bounds are gone: nothing to keep in sync.
+        assert not hasattr(settings, "max_description_words")
+        assert not hasattr(settings, "min_target_words")
+        assert not hasattr(settings, "max_target_words")

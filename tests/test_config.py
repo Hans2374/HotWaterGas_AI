@@ -130,17 +130,24 @@ class TestRemovedStructuredDraftSettings:
         assert not hasattr(settings, "gemini_min_target_words")
         assert not hasattr(settings, "gemini_max_target_words")
 
-    def test_the_translation_bounds_are_still_available(self, clean_env: None) -> None:
-        # The translation bounds are the retained generation path's own
-        # bounds.
+    def test_the_source_bounds_are_still_available(self, clean_env: None) -> None:
+        # The source-side bounds are retained: they are not output
+        # restrictions.
         settings = Settings()
-        assert settings.min_target_words == 500
-        assert settings.max_target_words == 600
-        assert settings.max_description_words == 1200
         assert settings.max_source_bytes == 10 * 1024
         assert settings.max_provider_input_bytes == 32768
         assert settings.max_request_bytes == 8192
         assert settings.min_source_tokens == 350
+
+    def test_the_output_word_bounds_are_gone(self, clean_env: None) -> None:
+        # Length follows the source, so there is nothing to configure.
+        settings = Settings()
+        for name in (
+            "min_target_words",
+            "max_target_words",
+            "max_description_words",
+        ):
+            assert not hasattr(settings, name), name
 
 
 # ── The legacy environment-variable spellings ─────────────────────────────
@@ -157,9 +164,6 @@ class TestLegacyEnvAliases:
     """
 
     LEGACY_CASES = {
-        "V3_MIN_TARGET_WORDS": ("min_target_words", 111),
-        "V3_MAX_TARGET_WORDS": ("max_target_words", 222),
-        "V3_MAX_DESCRIPTION_WORDS": ("max_description_words", 333),
         "V3_MAX_SOURCE_BYTES": ("max_source_bytes", 4444),
         "V3_MAX_PROVIDER_INPUT_BYTES": ("max_provider_input_bytes", 55555),
         "V3_MIN_SOURCE_TOKENS": ("min_source_tokens", 66),
@@ -202,37 +206,21 @@ class TestLegacyEnvAliases:
         from app.config import LEGACY_ENV_ALIASES
 
         assert set(LEGACY_ENV_ALIASES.values()) == {
-            "MIN_TARGET_WORDS",
-            "MAX_TARGET_WORDS",
-            "MAX_DESCRIPTION_WORDS",
             "MAX_SOURCE_BYTES",
             "MAX_PROVIDER_INPUT_BYTES",
             "MIN_SOURCE_TOKENS",
         }
 
 
-# ── The output-length settings ─────────────────────────────────────────────
+# ── The provider generation budget ────────────────────────────────────────
 
 
-class TestOutputLengthSettings:
-    """The two settings that bound the generated description.
+class TestGenerationBudgetSettings:
+    """The provider token budget is a resource limit, not a word limit.
 
-    These are the coordinated pair that resolved the GTA 5 generation
-    failure: the ceiling must sit comfortably above the prompt's soft
-    target, and the provider budget must be large enough for a verbose
-    draft to actually finish.
+    It is untouched by the removal of the word-count bounds: it is what
+    stops a runaway generation at the provider.
     """
-
-    def test_the_ceiling_default_is_1200(
-        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The default must hold even when the service is started WITHOUT
-        # the local launcher (a bare ``uvicorn`` invocation, or Docker),
-        # so the ceiling is never left at the old 800-word value.
-        monkeypatch.delenv("MAX_DESCRIPTION_WORDS", raising=False)
-        monkeypatch.delenv("V3_MAX_DESCRIPTION_WORDS", raising=False)
-        settings = Settings()
-        assert settings.max_description_words == 1200
 
     def test_the_generation_budget_default_is_4096(
         self, clean_env: None, monkeypatch: pytest.MonkeyPatch
@@ -241,55 +229,15 @@ class TestOutputLengthSettings:
         settings = Settings()
         assert settings.ollama_num_predict == 4096
 
-    def test_the_ceiling_is_honoured_from_the_environment(
-        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("MAX_DESCRIPTION_WORDS", "1200")
-        assert Settings().max_description_words == 1200
-
     def test_the_generation_budget_is_honoured_from_the_environment(
         self, clean_env: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("OLLAMA_NUM_PREDICT", "4096")
         assert Settings().ollama_num_predict == 4096
 
-    def test_an_operator_may_still_lower_the_ceiling(
-        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The new default must not remove the operator's ability to
-        # tighten the bound: an explicit value still wins.
-        monkeypatch.setenv("MAX_DESCRIPTION_WORDS", "700")
-        assert Settings().max_description_words == 700
-
     def test_an_operator_may_still_lower_the_generation_budget(
         self, clean_env: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("OLLAMA_NUM_PREDICT", "1024")
         assert Settings().ollama_num_predict == 1024
-
-    def test_the_ceiling_keeps_the_soft_target_unchanged(
-        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The coordinated change raises the HARD ceiling only. The soft
-        # target range is the prompt's instruction and must stay at
-        # 500-600 words.
-        monkeypatch.setenv("MAX_DESCRIPTION_WORDS", "1200")
-        settings = Settings()
-        assert settings.min_target_words == 500
-        assert settings.max_target_words == 600
-        # The ceiling must remain strictly above the soft target.
-        assert settings.max_description_words > settings.max_target_words
-
-    def test_the_ceiling_is_a_rejection_boundary_not_a_truncation(
-        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A ceiling of 1200 must still refuse a longer draft, so raising
-        # it does not turn the bound into a "trim to fit" rule.
-        monkeypatch.setenv("MAX_DESCRIPTION_WORDS", "1200")
-        settings = Settings()
-        assert settings.max_description_words == 1200
-        # The lower bound of the field must stay well above the soft
-        # target's upper bound, and the upper bound must remain far
-        # above it, so the ceiling is a real limit.
-        assert settings.max_description_words >= 1200
 

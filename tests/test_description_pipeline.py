@@ -29,11 +29,8 @@ from unittest.mock import patch
 import pytest
 
 from app.config import (
-    DEFAULT_MAX_DESCRIPTION_WORDS,
     DEFAULT_MAX_SOURCE_BYTES,
-    DEFAULT_MAX_TARGET_WORDS,
     DEFAULT_MIN_SOURCE_TOKENS,
-    DEFAULT_MIN_TARGET_WORDS,
     Settings,
 )
 from app.errors import (
@@ -985,26 +982,24 @@ class TestTranslationService:
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
         response = svc.generate(self._request())
+        # The model's own count is discarded and recomputed.
         assert response.description.word_count == 4
-        assert response.description.within_target_range is False
 
-    def test_a_short_translation_is_reported_as_below_target(
+    def test_a_short_translation_is_accepted_without_a_length_warning(
         self, service: DescriptionTranslationService
     ) -> None:
-        # The Portal 2 source is genuinely short, so BOTH warnings fire:
-        # one about the source, one about the output.
+        # There is no target range any more: a short translation is a
+        # normal outcome, not something to report.
         response = service.generate(self._request())
         codes = [w.code for w in response.warnings]
-        assert "translation_below_target" in codes
-        below = [w for w in response.warnings if w.code == "translation_below_target"]
-        assert below[0].severity == "info"
+        assert "translation_below_target" not in codes
 
     def test_a_short_translation_alone_does_not_claim_an_insufficient_source(
         self, settings: Settings, portal_2_payload: Dict[str, Any]
     ) -> None:
         # The source is made long enough to be sufficient, and the model
-        # returns a short answer. The output warning fires; the source
-        # warning must NOT, because the source was fine.
+        # returns a short answer. No source warning fires, because the
+        # source was fine.
         settings = settings.model_copy(update={"min_source_tokens": 100})
         provider = FakeProvider({"description": {"text": "một hai ba"}})
         svc = DescriptionTranslationService(
@@ -1014,116 +1009,39 @@ class TestTranslationService:
         )
         response = svc.generate(self._request())
         codes = [w.code for w in response.warnings]
-        assert "translation_below_target" in codes
-        assert "source_insufficient" not in codes
-        assert response.description_source.source_sufficient is True
-        assert response.description.within_target_range is False
-
-    def test_a_sufficient_source_with_a_long_translation_is_clean(
-        self, settings: Settings, portal_2_payload: Dict[str, Any]
-    ) -> None:
-        settings = settings.model_copy(update={"min_source_tokens": 100})
-        provider = FakeProvider(
-            {
-                "description": {
-                    "text": " ".join(["từ"] * DEFAULT_MIN_TARGET_WORDS)
-                }
-            }
-        )
-        svc = DescriptionTranslationService(
-            settings=settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-        response = svc.generate(self._request())
-        codes = [w.code for w in response.warnings]
         assert "translation_below_target" not in codes
         assert "source_insufficient" not in codes
-        assert response.description.within_target_range is True
         assert response.description_source.source_sufficient is True
 
-    def test_a_translation_over_the_hard_ceiling_fails(
-        self, settings: Settings, portal_2_payload: Dict[str, Any]
-    ) -> None:
-        provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}}
-        )
-        svc = DescriptionTranslationService(
-            settings=settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-        with pytest.raises(InvalidProviderOutputError):
-            svc.generate(self._request())
-
-    def test_a_translation_at_the_hard_ceiling_is_accepted(
-        self, settings: Settings, portal_2_payload: Dict[str, Any]
-    ) -> None:
-        provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * DEFAULT_MAX_DESCRIPTION_WORDS)}}
-        )
-        svc = DescriptionTranslationService(
-            settings=settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-        response = svc.generate(self._request())
-        assert response.description.word_count == DEFAULT_MAX_DESCRIPTION_WORDS
-
-    # ── The coordinated output-limit regression ──────────────────────────
+    # ── Length is no longer a limit ──────────────────────────────────────
     #
-    # The GTA 5 failure: the model produced 830 and 854 words, finished
-    # cleanly (finish_reason=stop), and the service rejected both because
-    # the ceiling was 800 words. These tests pin the fixed behaviour:
-    # such a draft is now accepted, the ceiling still rejects what is
-    # genuinely over it, and nothing is ever silently truncated.
+    # The description length follows the source. A draft is never
+    # rejected for being long, and it is never trimmed.
 
-    def test_an_830_word_translation_is_accepted_at_the_1200_ceiling(
+    def test_a_very_long_translation_is_accepted(
         self, settings: Settings, portal_2_payload: Dict[str, Any]
     ) -> None:
-        # The exact regression case: 830 words used to be rejected by the
-        # 800-word ceiling. It must now be accepted, and it must be
-        # accepted COMPLETE - not trimmed.
-        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
-        text = " ".join(["từ"] * 830)
+        # Far beyond the old 1,200-word ceiling.
+        text = " ".join(["từ"] * 5000)
         provider = FakeProvider({"description": {"text": text}})
         svc = DescriptionTranslationService(
-            settings=ceiling_settings,
+            settings=settings,
             provider=provider,
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
 
         response = svc.generate(self._request())
 
-        assert response.description.word_count == 830
+        assert response.description.word_count == 5000
         # The whole draft survives: no truncation whatsoever.
         assert response.description.text == text
 
-    def test_an_854_word_translation_is_accepted_at_the_1200_ceiling(
+    def test_a_2038_word_translation_is_accepted(
         self, settings: Settings, portal_2_payload: Dict[str, Any]
     ) -> None:
-        # The second observed failing attempt.
-        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
-        text = " ".join(["từ"] * 854)
-        provider = FakeProvider({"description": {"text": text}})
-        svc = DescriptionTranslationService(
-            settings=ceiling_settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-
-        response = svc.generate(self._request())
-
-        assert response.description.word_count == 854
-        assert response.description.text == text
-
-    def test_the_default_settings_accept_an_830_word_translation(
-        self, settings: Settings, portal_2_payload: Dict[str, Any]
-    ) -> None:
-        # The same case, but against the DEFAULT settings rather than an
-        # explicitly overridden ceiling. This is what the service actually
-        # runs with after the coordinated change.
-        text = " ".join(["từ"] * 830)
+        # The production regression: 2,038 words with finish_reason=stop
+        # used to be rejected with HTTP 502.
+        text = " ".join(["từ"] * 2038)
         provider = FakeProvider({"description": {"text": text}})
         svc = DescriptionTranslationService(
             settings=settings,
@@ -1133,115 +1051,44 @@ class TestTranslationService:
 
         response = svc.generate(self._request())
 
-        assert response.description.word_count == 830
+        assert response.description.word_count == 2038
         assert response.description.text == text
 
-    def test_an_oversized_translation_is_still_rejected_at_the_1200_ceiling(
-        self, settings: Settings, portal_2_payload: Dict[str, Any]
-    ) -> None:
-        # Raising the ceiling must not remove it: 1201 words is still
-        # refused, so the bound stays a real limit.
-        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
-        provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * 1201)}}
-        )
-        svc = DescriptionTranslationService(
-            settings=ceiling_settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-
-        with pytest.raises(InvalidProviderOutputError):
-            svc.generate(self._request())
-
-    def test_the_rejection_diagnostic_reports_the_configured_ceiling(
+    def test_no_over_ceiling_record_is_emitted_for_a_long_translation(
         self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
     ) -> None:
-        # The diagnostic must report the CONFIGURED ceiling, not the
-        # default. An operator who tuned the bound needs to see their own
-        # number in the log.
         import logging
 
-        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
-        provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * 1201)}}
-        )
+        provider = FakeProvider({"description": {"text": " ".join(["từ"] * 2038)}})
         svc = DescriptionTranslationService(
-            settings=ceiling_settings,
+            settings=settings,
             provider=provider,
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
-        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
-            with pytest.raises(InvalidProviderOutputError):
-                svc.generate(self._request())
-
-        assert "provider_output_over_ceiling" in caplog.text
-        assert "max_description_words=1200" in caplog.text
-        # The configured ceiling must be reported, and the old default
-        # must not appear as the ceiling.
-        assert "max_description_words=800" not in caplog.text
-
-    def test_the_rejection_diagnostic_reports_a_lowered_ceiling(
-        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
-    ) -> None:
-        # The diagnostic follows the configured value in BOTH directions,
-        # so an operator who tightens the bound sees their own number.
-        import logging
-
-        ceiling_settings = settings.model_copy(update={"max_description_words": 700})
-        provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * 701)}}
-        )
-        svc = DescriptionTranslationService(
-            settings=ceiling_settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
-            with pytest.raises(InvalidProviderOutputError):
-                svc.generate(self._request())
-
-        assert "max_description_words=700" in caplog.text
-        assert "max_description_words=1200" not in caplog.text
-
-    def test_the_error_message_names_the_configured_ceiling(
-        self, settings: Settings, portal_2_payload: Dict[str, Any]
-    ) -> None:
-        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
-        provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * 1201)}}
-        )
-        svc = DescriptionTranslationService(
-            settings=ceiling_settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-
-        with pytest.raises(InvalidProviderOutputError) as excinfo:
+        with caplog.at_level(logging.DEBUG, logger="app.services.generation"):
             svc.generate(self._request())
 
-        assert "1200" in str(excinfo.value)
+        assert "provider_output_over_ceiling" not in caplog.text
 
-    def test_no_truncation_happens_at_the_ceiling(
-        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    def test_the_output_length_is_recorded_as_neutral_telemetry(
+        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
     ) -> None:
-        # A draft exactly AT the ceiling is returned whole. The service
-        # never trims text to fit inside the bound.
-        ceiling_settings = settings.model_copy(update={"max_description_words": 1200})
-        text = " ".join(["từ"] * 1200)
-        provider = FakeProvider({"description": {"text": text}})
+        import logging
+
+        provider = FakeProvider({"description": {"text": " ".join(["từ"] * 2038)}})
         svc = DescriptionTranslationService(
-            settings=ceiling_settings,
+            settings=settings,
             provider=provider,
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
+        with caplog.at_level(logging.INFO, logger="app.services.generation"):
+            svc.generate(self._request())
 
-        response = svc.generate(self._request())
-
-        assert response.description.word_count == 1200
-        assert response.description.text == text
-        # Not a single word was dropped.
-        assert len(response.description.text.split()) == 1200
+        # Recorded, with no band and no status.
+        assert "description_word_count" in caplog.text
+        assert "word_count=2038" in caplog.text
+        assert "status=" not in caplog.text
+        assert "max_description_words" not in caplog.text
 
 
     def test_a_truncated_source_is_reported(
@@ -1354,12 +1201,14 @@ class TestTranslationService:
         with pytest.raises(InvalidProviderOutputError):
             svc.generate(self._request())
 
-    def test_the_soft_target_is_not_enforced_as_a_requirement(
+    def test_a_short_translation_is_not_treated_as_a_failure(
         self, service: DescriptionTranslationService
     ) -> None:
+        # There is no minimum: a translation shorter than any old target
+        # is a normal, successful result.
         response = service.generate(self._request())
-        assert response.description.word_count < DEFAULT_MIN_TARGET_WORDS
-        assert response.description.within_target_range is False
+        assert response.description.word_count > 0
+        assert response.description.text
 
 
 # ── The finish reason ─────────────────────────────────────────────────────
@@ -1385,17 +1234,44 @@ class TestFinishReasonInTheResponse:
         response = svc.generate(self._request())
         assert response.model.finish_reason == "stop"
 
-    def test_a_length_finish_reason_is_populated(
+    def test_a_length_finish_reason_is_rejected_as_incomplete(
         self, settings: Settings, portal_2_payload: Dict[str, Any]
     ) -> None:
+        # Valid JSON is not enough: a provider that reports it stopped at
+        # its output budget did not finish the description.
         provider = FakeProvider(finish_reason="length")
         svc = DescriptionTranslationService(
             settings=settings,
             provider=provider,
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
+        with pytest.raises(InvalidProviderOutputError):
+            svc.generate(self._request())
+
+    def test_a_stop_finish_reason_is_still_accepted(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        provider = FakeProvider(finish_reason="stop")
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
         response = svc.generate(self._request())
-        assert response.model.finish_reason == "length"
+        assert response.model.finish_reason == "stop"
+
+    def test_an_unknown_finish_reason_is_not_treated_as_a_budget_stop(
+        self, settings: Settings, portal_2_payload: Dict[str, Any]
+    ) -> None:
+        # An unrecognised reason is not evidence of truncation.
+        provider = FakeProvider(finish_reason="some_new_reason")
+        svc = DescriptionTranslationService(
+            settings=settings,
+            provider=provider,
+            steam_retriever=FakeSteamRetriever(portal_2_payload),
+        )
+        response = svc.generate(self._request())
+        assert response.model.finish_reason == "some_new_reason"
 
     def test_a_provider_without_a_finish_reason_yields_none(
         self, settings: Settings, portal_2_payload: Dict[str, Any]
@@ -1425,33 +1301,36 @@ class TestFinishReasonInTheResponse:
 
 
 class TestInvalidOutputDiagnostics:
-    """The ceiling rejection is recorded with safe metadata only."""
+    """Integrity diagnostics are recorded with safe metadata only.
 
-    def _over_ceiling_provider(self) -> FakeProvider:
-        return FakeProvider(
-            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}}
-        )
+    The word-count ceiling is gone, so these tests no longer use it as
+    the way to provoke a failure. Malformed payloads and output-budget
+    termination are what remain.
+    """
 
-    def test_the_ceiling_rejection_is_logged(
+    def _malformed_provider(self) -> FakeProvider:
+        # Missing the required ``description`` object.
+        return FakeProvider({"not_description": {}})
+
+    def test_a_malformed_payload_is_logged_without_its_text(
         self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
     ) -> None:
         import logging
 
-        provider = self._over_ceiling_provider()
+        marker = "CHUỖI-BIẾT-DỊCH-RIÊNG"
+        provider = FakeProvider(
+            {"description": {"text": marker}, "unexpected_extra": marker}
+        )
         svc = DescriptionTranslationService(
             settings=settings,
             provider=provider,
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
-        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
-            with pytest.raises(InvalidProviderOutputError):
-                svc.generate(self._request())
+        with caplog.at_level(logging.DEBUG, logger="app.services.generation"):
+            svc.generate(self._request())
 
-        text = caplog.text
-        assert "provider_output_over_ceiling" in text
-        assert f"max_description_words={DEFAULT_MAX_DESCRIPTION_WORDS}" in text
-        assert "provider=ollama" in text
-        assert "model_id=fake-model" in text
+        # Whatever is logged, the generated text is not in it.
+        assert marker not in caplog.text
 
     def test_the_diagnostic_carries_the_finish_reason(
         self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
@@ -1459,7 +1338,7 @@ class TestInvalidOutputDiagnostics:
         import logging
 
         provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}},
+            {"description": {"text": "một hai ba"}},
             finish_reason="length",
         )
         svc = DescriptionTranslationService(
@@ -1479,7 +1358,8 @@ class TestInvalidOutputDiagnostics:
         import logging
 
         provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}},
+            {"description": {"text": "một hai ba"}},
+            finish_reason="length",
             num_predict=2048,
         )
         svc = DescriptionTranslationService(
@@ -1499,7 +1379,8 @@ class TestInvalidOutputDiagnostics:
         import logging
 
         provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}}
+            {"description": {"text": "một hai ba"}},
+            finish_reason="length",
         )
         svc = DescriptionTranslationService(
             settings=settings,
@@ -1512,40 +1393,18 @@ class TestInvalidOutputDiagnostics:
 
         assert "num_predict=unknown" in caplog.text
 
-    def test_the_diagnostic_never_contains_the_generated_text(
-        self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
-    ) -> None:
-        import logging
-
-        marker = "CHUỖI-BIẾT-DỊCH-RIÊNG"
-        provider = FakeProvider(
-            {"description": {"text": f"{marker} " + " ".join(["từ"] * DEFAULT_MAX_DESCRIPTION_WORDS)}}
-        )
-        svc = DescriptionTranslationService(
-            settings=settings,
-            provider=provider,
-            steam_retriever=FakeSteamRetriever(portal_2_payload),
-        )
-        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
-            with pytest.raises(InvalidProviderOutputError):
-                svc.generate(self._request())
-
-        assert marker not in caplog.text
-
     def test_the_diagnostic_never_contains_the_source_description(
         self, settings: Settings, portal_2_payload: Dict[str, Any], caplog
     ) -> None:
         import logging
 
-        provider = FakeProvider(
-            {"description": {"text": " ".join(["từ"] * (DEFAULT_MAX_DESCRIPTION_WORDS + 1))}}
-        )
+        provider = FakeProvider({"not_description": {}})
         svc = DescriptionTranslationService(
             settings=settings,
             provider=provider,
             steam_retriever=FakeSteamRetriever(portal_2_payload),
         )
-        with caplog.at_level(logging.WARNING, logger="app.services.generation"):
+        with caplog.at_level(logging.DEBUG, logger="app.services.generation"):
             with pytest.raises(InvalidProviderOutputError):
                 svc.generate(self._request())
 
@@ -1718,10 +1577,10 @@ class TestLocaleIsolation:
         for item in evidence:
             assert "l=english" in (item.source_ref or "")
 
-    def test_the_translation_bounds_are_separate(self) -> None:
-        assert DEFAULT_MIN_TARGET_WORDS == 500
-        assert DEFAULT_MAX_TARGET_WORDS == 600
-        assert DEFAULT_MAX_DESCRIPTION_WORDS == 1200
+    def test_the_source_bounds_remain(self) -> None:
+        # The source-side bounds are not output restrictions and stay.
+        assert DEFAULT_MIN_SOURCE_TOKENS == 350
+        assert DEFAULT_MAX_SOURCE_BYTES > 0
 
 
 # ── The prompt ────────────────────────────────────────────────────────────
@@ -1736,21 +1595,28 @@ class TestPrompt:
         )
         return build_prompts(
             selection=selection,
-            min_target_words=DEFAULT_MIN_TARGET_WORDS,
-            max_target_words=DEFAULT_MAX_TARGET_WORDS,
         )
 
     def test_the_system_prompt_forbids_invention(self) -> None:
         system_prompt, _user = self._prompts()
         assert "KHÔNG thêm" in system_prompt
         assert "KHÔNG dùng kiến thức ngoài" in system_prompt
-        assert "KHÔNG tóm tắt bỏ mất" in system_prompt
+        assert "giữ nguyên mọi thông tin có ý nghĩa" in system_prompt
 
-    def test_the_system_prompt_states_the_soft_target(self) -> None:
+    def test_the_system_prompt_states_no_fixed_word_count(self) -> None:
+        # No target, no ceiling, no band.
         system_prompt, _user = self._prompts()
-        assert str(DEFAULT_MIN_TARGET_WORDS) in system_prompt
-        assert str(DEFAULT_MAX_TARGET_WORDS) in system_prompt
-        assert "MỀM" in system_prompt
+        assert "500" not in system_prompt
+        assert "600" not in system_prompt
+        assert "1200" not in system_prompt
+        assert "MỀM" not in system_prompt
+        assert "CỨNG" not in system_prompt
+
+    def test_the_system_prompt_asks_for_natural_length(self) -> None:
+        system_prompt, _user = self._prompts()
+        assert "phù hợp tự nhiên" in system_prompt
+        assert "lấp đầy" in system_prompt
+        assert "lặp lại" in system_prompt
 
     def test_the_system_prompt_forbids_self_verification(self) -> None:
         system_prompt, _user = self._prompts()
@@ -1775,8 +1641,6 @@ class TestPrompt:
         )
         _system_prompt, user_prompt = build_prompts(
             selection=selection,
-            min_target_words=DEFAULT_MIN_TARGET_WORDS,
-            max_target_words=DEFAULT_MAX_TARGET_WORDS,
         )
         assert "bị cắt" in user_prompt
 
@@ -1898,8 +1762,6 @@ class TestDescriptionOnlyBoundary:
                 selection=select_description_source(
                     {"detailed_description": "<p>Body.</p>"}
                 ),
-                min_target_words=DEFAULT_MIN_TARGET_WORDS,
-                max_target_words=DEFAULT_MAX_TARGET_WORDS,
             )
 
     # ── The other structured fields ──────────────────────────────────
@@ -1949,17 +1811,22 @@ class TestDescriptionOnlyBoundary:
         assert "tiếng Việt" in prompts["user_prompt"]
         assert "dịch" in prompts["system_prompt"].lower()
 
-    def test_the_length_constraints_are_intact(self, prompts: Dict[str, str]) -> None:
-        assert str(DEFAULT_MIN_TARGET_WORDS) in prompts["system_prompt"]
-        assert str(DEFAULT_MAX_TARGET_WORDS) in prompts["system_prompt"]
-        assert "MỀM" in prompts["system_prompt"]
+    def test_no_fixed_word_count_remains(self, prompts: Dict[str, str]) -> None:
+        # The prompt no longer carries a target or a ceiling.
+        assert "500" not in prompts["system_prompt"]
+        assert "600" not in prompts["system_prompt"]
+        assert "1200" not in prompts["system_prompt"]
+        assert "MỀM" not in prompts["system_prompt"]
+        # But it still asks for completeness and natural length.
+        assert "giữ nguyên mọi thông tin có ý nghĩa" in prompts["system_prompt"]
+        assert "phù hợp tự nhiên" in prompts["system_prompt"]
 
     def test_the_fidelity_instructions_are_intact(
         self, prompts: Dict[str, str]
     ) -> None:
         assert "KHÔNG thêm" in prompts["system_prompt"]
         assert "KHÔNG dùng kiến thức ngoài" in prompts["system_prompt"]
-        assert "KHÔNG tóm tắt bỏ mất" in prompts["system_prompt"]
+        assert "giữ nguyên mọi thông tin có ý nghĩa" in prompts["system_prompt"]
 
     def test_the_source_is_still_marked_as_untrusted_data(
         self, prompts: Dict[str, str]
@@ -2155,7 +2022,7 @@ class TestRegression:
     def test_the_prompt_version_is_updated(self) -> None:
         from app.services.generation import PROMPT_VERSION
 
-        assert PROMPT_VERSION == "v3.2"
+        assert PROMPT_VERSION == "v3.3"
 
 
 # ── The route ─────────────────────────────────────────────────────────────

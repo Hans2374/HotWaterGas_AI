@@ -74,8 +74,8 @@ class TestValidate:
         result = validate_generated_text(
             SAMPLE_VIETNAMESE,
             max_words=400,
-            min_target_words=120,
-            max_target_words=200,
+            min_target_range=120,
+            max_target_range=200,
         )
         assert isinstance(result, ValidatedOutput)
         # The sample is ~150 words, which is inside the soft range.
@@ -88,8 +88,8 @@ class TestValidate:
         result = validate_generated_text(
             "   " + SAMPLE_VIETNAMESE + "\n\n",
             max_words=400,
-            min_target_words=120,
-            max_target_words=200,
+            min_target_range=120,
+            max_target_range=200,
         )
         assert result.text == SAMPLE_VIETNAMESE
 
@@ -98,8 +98,8 @@ class TestValidate:
             validate_generated_text(
                 None,
                 max_words=400,
-                min_target_words=120,
-                max_target_words=200,
+                min_target_range=120,
+                max_target_range=200,
             )
 
     def test_rejects_empty_string(self) -> None:
@@ -107,8 +107,8 @@ class TestValidate:
             validate_generated_text(
                 "",
                 max_words=400,
-                min_target_words=120,
-                max_target_words=200,
+                min_target_range=120,
+                max_target_range=200,
             )
 
     def test_rejects_whitespace_only(self) -> None:
@@ -116,8 +116,8 @@ class TestValidate:
             validate_generated_text(
                 "   \n\t  ",
                 max_words=400,
-                min_target_words=120,
-                max_target_words=200,
+                min_target_range=120,
+                max_target_range=200,
             )
 
     def test_rejects_non_string(self) -> None:
@@ -125,8 +125,8 @@ class TestValidate:
             validate_generated_text(
                 ["not", "a", "string"],
                 max_words=400,
-                min_target_words=120,
-                max_target_words=200,
+                min_target_range=120,
+                max_target_range=200,
             )
 
     def test_rejects_output_exceeding_max_words(self) -> None:
@@ -134,8 +134,8 @@ class TestValidate:
             validate_generated_text(
                 SAMPLE_VIETNAMESE,
                 max_words=10,
-                min_target_words=120,
-                max_target_words=200,
+                min_target_range=120,
+                max_target_range=200,
             )
         # The error must not contain any provider-specific content.
         assert "Aurora" not in str(exc.value)
@@ -147,8 +147,8 @@ class TestValidate:
         result = validate_generated_text(
             "Một trò chơi phiêu lưu ngắn.",
             max_words=400,
-            min_target_words=120,
-            max_target_words=200,
+            min_target_range=120,
+            max_target_range=200,
         )
         assert result.within_target_range is False
         assert result.text == "Một trò chơi phiêu lưu ngắn."
@@ -158,8 +158,8 @@ class TestValidate:
         result = validate_generated_text(
             text,
             max_words=400,
-            min_target_words=120,
-            max_target_words=200,
+            min_target_range=120,
+            max_target_range=200,
         )
         assert result.word_count == 120
         assert result.within_target_range is True
@@ -169,11 +169,21 @@ class TestValidate:
         result = validate_generated_text(
             text,
             max_words=400,
-            min_target_words=120,
-            max_target_words=200,
+            min_target_range=120,
+            max_target_range=200,
         )
         assert result.word_count == 200
         assert result.within_target_range is True
+
+    def test_no_length_limit_applies_by_default(self) -> None:
+        # The production pipeline passes no bounds at all: a long text is
+        # accepted, because length follows the source.
+        text = " ".join(["từ"] * 5000)
+        result = validate_generated_text(text)
+        assert result.word_count == 5000
+        assert result.text == text
+        # No range was supplied, so nothing claims to be within one.
+        assert result.within_target_range is False
 
     def test_silent_truncation_is_prevented(self) -> None:
         # 11 words vs max_words=10: the validator must raise, not
@@ -183,6 +193,6 @@ class TestValidate:
             validate_generated_text(
                 text,
                 max_words=10,
-                min_target_words=5,
-                max_target_words=8,
+                min_target_range=5,
+                max_target_range=8,
             )

@@ -99,25 +99,27 @@ def normalize_output(text: str) -> str:
 def validate_generated_text(
     raw_text: Optional[str],
     *,
-    max_words: int,
-    min_target_words: int,
-    max_target_words: int,
+    max_words: Optional[int] = None,
+    min_target_range: Optional[int] = None,
+    max_target_range: Optional[int] = None,
 ) -> ValidatedOutput:
     """Validate the text returned by the provider.
 
-    Parameters
-    ----------
-    raw_text:
-        The generated text, or ``None`` if the provider produced no text
-        at all.
+    The length rules are **optional** and off by default. The production
+    pipeline no longer applies any word-count limit, so it calls this
+    with none of them: the length of a description follows its source.
+
+    A keyword-only argument is kept for callers that still want a bound
+    of their own, but passing one is a choice made by that caller, not a
+    rule of the pipeline.
     max_words:
-        Hard upper bound on the number of words the validator will accept.
-        Exceeding this raises :class:`InvalidProviderOutputError` so the
-        output is **never** silently truncated.
-    min_target_words, max_target_words:
-        Bounds of the soft 120–200-word target range. The output is
-        classified against this range but never rejected on the basis of
-        word count alone.
+        Optional hard upper bound. When ``None`` (the default) no maximum
+        is applied. Exceeding a supplied bound raises
+        :class:`InvalidProviderOutputError` so the output is **never**
+        silently truncated.
+    min_target_range, max_target_range:
+        Optional bounds used only to fill ``within_target_range``. They
+        never reject anything.
     """
 
     # Lazy import to avoid a circular dependency with ``app.errors`` at
@@ -140,13 +142,18 @@ def validate_generated_text(
     if word_count == 0:
         raise InvalidProviderOutputError("provider returned whitespace-only text")
 
-    if word_count > max_words:
-        # The spec requires safe handling: do not silently truncate.
+    if max_words is not None and word_count > max_words:
+        # Never silently truncate: a caller that asked for a bound gets
+        # a rejection, not a shortened text.
         raise InvalidProviderOutputError(
             f"provider output exceeds the {max_words}-word maximum"
         )
 
-    within_range = min_target_words <= word_count <= max_target_words
+    within_range = (
+        min_target_range is not None
+        and max_target_range is not None
+        and min_target_range <= word_count <= max_target_range
+    )
 
     return ValidatedOutput(
         text=cleaned,

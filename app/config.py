@@ -139,28 +139,6 @@ DEFAULT_GROQ_MAX_CONCURRENCY: int = 2
 #   It is expressed in UTF-8 bytes because that is the only measure that
 #   behaves identically for every language.
 
-#: Lower bound of the soft target range, in whitespace-separated
-#: tokens (Vietnamese syllables).
-DEFAULT_MIN_TARGET_WORDS: int = 500
-
-#: Upper bound of the soft target range.
-DEFAULT_MAX_TARGET_WORDS: int = 600
-
-#: Hard ceiling on the number of whitespace-separated tokens the
-#: translated description may contain.
-#:
-#: This is a REJECTION boundary, never a truncation: a description above
-#: it is refused rather than silently trimmed.
-#:
-#: The soft target range (500-600 words) is the prompt's instruction, and
-#: this ceiling is deliberately well above it. A local qwen3:8b draft
-#: occasionally overshoots the soft target by a wide margin on a verbose
-#: product, and such a draft used to be rejected here even though the
-#: model had finished cleanly (``finish_reason=stop``). The ceiling
-#: therefore leaves enough headroom to accept a completed draft while
-#: still refusing an unreasonably long one.
-DEFAULT_MAX_DESCRIPTION_WORDS: int = 1200
-
 #: Maximum size, in UTF-8 bytes, of the English description source that
 #: is shown to the model.
 #:
@@ -231,9 +209,6 @@ DEFAULT_MIN_SOURCE_TOKENS: int = 350
 #: This table documents the mapping in one place. It is the list a
 #: deployment can read to know which old spellings still work.
 LEGACY_ENV_ALIASES: dict[str, str] = {
-    "V3_MIN_TARGET_WORDS": "MIN_TARGET_WORDS",
-    "V3_MAX_TARGET_WORDS": "MAX_TARGET_WORDS",
-    "V3_MAX_DESCRIPTION_WORDS": "MAX_DESCRIPTION_WORDS",
     "V3_MAX_SOURCE_BYTES": "MAX_SOURCE_BYTES",
     "V3_MAX_PROVIDER_INPUT_BYTES": "MAX_PROVIDER_INPUT_BYTES",
     "V3_MIN_SOURCE_TOKENS": "MIN_SOURCE_TOKENS",
@@ -518,46 +493,12 @@ class Settings(BaseSettings):
     # **separate** from every other path's bounds: a translated
     # description is a document with its own length profile.
     #
-    # They are settings fields (rather than compiled-in constants) so a
-    # deployment can tighten or relax them without a code change. The
-    # defaults are the documented values.
-    min_target_words: int = Field(
-        default=DEFAULT_MIN_TARGET_WORDS,
-        validation_alias=AliasChoices(
-            "MIN_TARGET_WORDS",
-            "V3_MIN_TARGET_WORDS",
-        ),
-        ge=1,
-        le=10_000,
-        description=(
-            "Lower bound of the soft target range, in whitespace-"
-            "separated tokens. A soft target: a shorter translation is "
-            "returned, with a warning, rather than being padded."
-        ),
-    )
-    max_target_words: int = Field(
-        default=DEFAULT_MAX_TARGET_WORDS,
-        validation_alias=AliasChoices(
-            "MAX_TARGET_WORDS",
-            "V3_MAX_TARGET_WORDS",
-        ),
-        ge=1,
-        le=10_000,
-        description="Upper bound of the soft target range.",
-    )
-    max_description_words: int = Field(
-        default=DEFAULT_MAX_DESCRIPTION_WORDS,
-        validation_alias=AliasChoices(
-            "MAX_DESCRIPTION_WORDS",
-            "V3_MAX_DESCRIPTION_WORDS",
-        ),
-        ge=1,
-        le=100_000,
-        description=(
-            "Hard upper bound on the description's token count. A "
-            "translation above it is rejected, never truncated."
-        ),
-    )
+    # There is deliberately no output word-count bound here. The length
+    # of the description follows the source: a fixed number would be an
+    # arbitrary rule that the source, not the number, should decide. The
+    # source-side bounds below (``max_source_bytes``,
+    # ``max_provider_input_bytes``) and the provider token budgets are
+    # what actually bound a request.
     max_source_bytes: int = Field(
         default=DEFAULT_MAX_SOURCE_BYTES,
         validation_alias=AliasChoices(

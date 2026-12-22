@@ -35,7 +35,7 @@
           },
           "within_target_range": {
             "default": false,
-            "description": "True when the token count sits inside the soft target range. Server-owned, and purely informational.",
+            "description": "Deprecated compatibility field, kept so existing consumers keep deserialising the response. There is no target range any more, so it is always False and carries no meaning. Server-owned.",
             "title": "Within Target Range",
             "type": "boolean"
           },

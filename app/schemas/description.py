@@ -93,14 +93,14 @@ WarningSeverity = Literal["info", "warning"]
 #:     it is measured on the source blocks — never on the model's
 #:     output. A short translation does not produce this warning.
 #: ``translation_below_target``
-#:     The translated text is shorter than the soft target range. This
-#:     is a statement about the **output**. It is emitted whether or not
-#:     the source was sufficient, so a consumer can tell "the model
-#:     returned less than we asked for" from "there was not enough to
-#:     translate".
+#:     **Deprecated and no longer emitted.** There is no target range any
+#:     more: the length of a translation follows its source. The code is
+#:     kept in :data:`WARNING_CODES` so consumers that already switch on
+#:     it keep compiling and deserialising.
 #: ``description_over_ceiling``
-#:     The translated description exceeded the hard ceiling and the call
-#:     failed. The draft is never truncated to fit.
+#:     **Deprecated and no longer emitted.** There is no word-count
+#:     ceiling any more, so a description is never rejected for being
+#:     long. Kept in :data:`WARNING_CODES` for consumer compatibility.
 #: ``source_block_dropped``
 #:     At least one source block did not fit inside the source budget.
 #: ``output_language_unverified``
@@ -314,8 +314,9 @@ class TranslatedDescription(BaseModel):
     within_target_range: bool = Field(
         default=False,
         description=(
-            "True when the token count sits inside the soft target range. "
-            "Server-owned, and purely informational."
+            "Deprecated compatibility field, kept so existing consumers keep "
+            "deserialising the response. There is no target range any more, "
+            "so it is always False and carries no meaning. Server-owned."
         ),
     )
     verification: FieldVerification = Field(default_factory=FieldVerification)
