@@ -66,6 +66,13 @@ MODELS_PATH = "/models"
 #: proxy can redirect it; the value never carries a credential.
 DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 
+#: Finish reasons meaning the generation budget cut the answer short. Once
+#: one is seen it is kept: the service rejects an exhausted budget, and a
+#: later reason in the same stream must not erase the evidence. Mirrors the
+#: service's own set rather than importing it - a provider must not depend
+#: on the generation layer.
+_BUDGET_FINISH_REASONS = frozenset({"length"})
+
 #: The response format sent on every call.
 #:
 #: ``json_object`` is used rather than strict JSON Schema mode. The
@@ -360,6 +367,11 @@ class GroqProvider:
         content_parts: List[str] = []
         finish_reason: Optional[str] = None
         saw_done = False
+        # Observability only, never content: whether the provider streamed
+        # anything we deliberately discard, and whether it signalled an
+        # error inside an HTTP 200 response.
+        reasoning_seen = False
+        stream_error_code: Optional[str] = None
 
         try:
             with self._client.stream(
@@ -425,6 +437,19 @@ class GroqProvider:
                     if not isinstance(decoded, dict):
                         continue
 
+                    # An error object inside an HTTP 200 stream is a
+                    # provider-side failure, not a malformed chunk. Its
+                    # code and type are safe to record; its message and
+                    # body are not.
+                    upstream_error = decoded.get("error")
+                    if isinstance(upstream_error, dict):
+                        code = upstream_error.get("code")
+                        kind = upstream_error.get("type")
+                        stream_error_code = str(
+                            code if code is not None else (kind or "unknown")
+                        )
+                        continue
+
                     choices = decoded.get("choices")
                     if not isinstance(choices, list) or not choices:
                         continue
@@ -438,10 +463,18 @@ class GroqProvider:
                         piece = delta.get("content")
                         if isinstance(piece, str) and piece:
                             content_parts.append(piece)
+                        elif delta.get("reasoning_content") or delta.get("reasoning"):
+                            # Recorded, never used as the answer.
+                            reasoning_seen = True
 
                     reason = choice.get("finish_reason")
                     if isinstance(reason, str) and reason:
-                        finish_reason = reason
+                        # A budget reason is sticky. It means the answer was
+                        # cut short, and a later ``stop`` cannot make that
+                        # untrue - last-wins would let a contradictory
+                        # stream hide an exhausted budget from the service.
+                        if finish_reason not in _BUDGET_FINISH_REASONS:
+                            finish_reason = reason
 
         except GenerationCancelledError:
             raise
@@ -474,8 +507,24 @@ class GroqProvider:
         # truncated answer from a malformed one.
         self._last_finish_reason = finish_reason
 
-        if not content_parts and not saw_done:
-            logger.warning("groq_stream_incomplete")
+        # A stream that ended with an explicit finish reason is a complete
+        # answer even when ``[DONE]`` never arrived: the reason is the
+        # provider's own statement that it finished. Requiring the sentinel
+        # as well would classify a valid response as incomplete.
+        terminated = saw_done or finish_reason is not None
+
+        if not content_parts and (stream_error_code is not None or not terminated):
+            # The cause is recorded so the failure is diagnosable from the
+            # logs alone. Nothing here is content: an error code, a
+            # boolean, and a bounded count.
+            logger.warning(
+                "groq_stream_incomplete finish_reason=%s saw_done=%s "
+                "reasoning_seen=%s stream_error_code=%s",
+                finish_reason or "unknown",
+                saw_done,
+                reasoning_seen,
+                stream_error_code or "none",
+            )
             raise InvalidProviderOutputError(
                 "The GroqCloud API returned an unreadable response."
             )
