@@ -101,9 +101,14 @@ DEFAULT_GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
 #: completion, but bounded: a translation can still emit a long document.
 DEFAULT_GROQ_REQUEST_TIMEOUT_SECONDS: int = 120
 
-#: Upper bound on generated tokens per call. Sized for a full translated
-#: description (the 500-600 word target is roughly 1.5k-2.5k tokens).
-DEFAULT_GROQ_MAX_TOKENS: int = 4096
+#: Upper bound on generated tokens per call. There is no fixed length
+#: target any more - a translation follows its source - so the budget is
+#: sized for the longest source the service accepts rather than for a
+#: word count. Vietnamese is token-expensive relative to English, and
+#: ``8192`` is the value a full production generation was validated with;
+#: the smaller ``4096`` could end a long description at the budget, which
+#: the service correctly treats as an incomplete answer.
+DEFAULT_GROQ_MAX_TOKENS: int = 8192
 
 #: Timeout for the readiness ``/models`` probe, in seconds.
 #:

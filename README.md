@@ -121,7 +121,7 @@ and (optionally) a local `.env` file. See `app/config.py` for the full list.
 | `GROQ_REQUEST_TIMEOUT_SECONDS` | `120` | Per-request timeout, 1–600 s. |
 | `GROQ_CONNECT_TIMEOUT_SECONDS` | `5` | TCP connect timeout, 1–60 s. |
 | `GROQ_MODELS_TIMEOUT_SECONDS` | `10` | Timeout for the readiness `/models` probe, 1–60 s. Separate from the generation timeout, and kept under the container healthcheck timeout (20 s). |
-| `GROQ_MAX_TOKENS` | `4096` | Upper bound on generated tokens per call, 1–32768. |
+| `GROQ_MAX_TOKENS` | `8192` | Upper bound on generated tokens per call, 1–32768. The default is the value a full production generation was validated with: Vietnamese is token-expensive and a long description can exhaust a smaller budget, which is reported as an incomplete answer. A deployment may still override it. |
 | `GROQ_TEMPERATURE` | `0.2` | Sampling temperature, 0.0–2.0. |
 | `GROQ_MAX_CONCURRENCY` | `2` | Maximum simultaneous generation calls per process, 1–32. Excess requests are refused with HTTP 429 rather than queued. Per process and in memory: not shared between instances. |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama HTTP API. Keep it on loopback; never point it at a public host. |
