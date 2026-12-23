@@ -1586,6 +1586,14 @@ class TestLocaleIsolation:
 # ── The prompt ────────────────────────────────────────────────────────────
 
 
+#: The one natural-language output-format instruction. It is a prefix of the
+#: closing section of the user prompt, chosen long enough that Steam source
+#: text mentioning JSON cannot collide with it.
+_FORMAT_INSTRUCTION = (
+    "Hãy trả về đúng một đối tượng JSON theo lược đồ đã cung cấp"
+)
+
+
 class TestPrompt:
     """The prompt is translation-only and carries the whole source."""
 
@@ -1621,6 +1629,104 @@ class TestPrompt:
     def test_the_system_prompt_forbids_self_verification(self) -> None:
         system_prompt, _user = self._prompts()
         assert "unverified" in system_prompt
+
+    def test_the_merged_rule_keeps_natural_length_and_forbids_padding(self) -> None:
+        # The two former rules are one now, and the merged rule must still
+        # carry both halves: length follows the source, and nothing is
+        # padded or repeated to reach one.
+        system_prompt, _user = self._prompts()
+
+        assert "phù hợp tự nhiên" in system_prompt
+        assert "không cần cố định độ dài" in system_prompt
+        assert "lấp đầy" in system_prompt
+        assert "lặp lại" in system_prompt
+        assert "nhân tạo" in system_prompt
+
+    def test_the_length_rule_appears_exactly_once(self) -> None:
+        # A merged rule is only merged if it is not also repeated. The
+        # words may recur inside the one rule for emphasis, so the check is
+        # on which rule carries them, not on a raw substring count.
+        system_prompt, _user = self._prompts()
+        rules = [
+            line for line in system_prompt.splitlines() if line[:2].strip().rstrip(".").isdigit()
+        ]
+        carrying = [rule for rule in rules if "lấp đầy" in rule]
+
+        assert system_prompt.count("phù hợp tự nhiên") == 1
+        assert len(carrying) == 1
+        assert carrying[0].startswith("4.")
+
+    def test_the_rules_are_numbered_without_a_gap(self) -> None:
+        # Merging two rules renumbers the rest: a skipped number would be
+        # a leftover from the edit, not a deliberate omission.
+        system_prompt, _user = self._prompts()
+        numbers = [
+            int(line.split(".")[0])
+            for line in system_prompt.splitlines()
+            if line[:2].strip().rstrip(".").isdigit()
+        ]
+
+        assert numbers == list(range(1, len(numbers) + 1))
+
+    def _prompts_for(self, html: str):
+        selection = select_description_source({"detailed_description": html})
+        return build_prompts(selection=selection)
+
+    def test_the_system_prompt_states_no_json_format_instruction(self) -> None:
+        # The provider enforces the shape with a strict schema, so the
+        # system prompt carries no natural-language format instruction at
+        # all. It is the section that must stay clean: rules there are
+        # about faithfulness, not about output syntax.
+        system_prompt, _user = self._prompts()
+
+        assert _FORMAT_INSTRUCTION.lower() not in system_prompt.lower()
+        assert "json" not in system_prompt.lower()
+
+    def test_the_user_prompt_closes_with_exactly_one_format_instruction(
+        self,
+    ) -> None:
+        # Exactly one instruction, and it is the closing section: the
+        # source text is rendered above it, so anything after it would mean
+        # the instruction is no longer the last thing the model reads.
+        _system, user_prompt = self._prompts()
+
+        assert user_prompt.count(_FORMAT_INSTRUCTION) == 1
+        assert user_prompt.rstrip().endswith("Không kèm giải thích.")
+
+        after = user_prompt.split(_FORMAT_INSTRUCTION, 1)[1]
+        assert "NỘI DUNG CẦN DỊCH" not in after
+
+    def test_the_format_instruction_is_independent_of_the_source_text(
+        self,
+    ) -> None:
+        # Regression: Steam copy legitimately mentions JSON/JSONL (save
+        # formats, modding tools, data exports). A source that says those
+        # words must not change how many format instructions the prompt
+        # carries - the count is a property of the template, not of the
+        # text being translated.
+        plain_system, plain_user = self._prompts()
+        json_system, json_user = self._prompts_for(
+            "<h2>Features</h2><p>Exports JSON and JSONL save files.</p>"
+        )
+
+        # The fixture really did carry the words into the source text.
+        assert json_user.lower().count("json") > plain_user.lower().count("json")
+
+        assert json_system == plain_system
+        assert json_user.count(_FORMAT_INSTRUCTION) == 1
+        assert json_user.rstrip().endswith("Không kèm giải thích.")
+
+        # The closing instruction section is byte-identical for both
+        # sources, so it is provably not derived from the source.
+        assert json_user.split(_FORMAT_INSTRUCTION, 1)[1] == plain_user.split(
+            _FORMAT_INSTRUCTION, 1
+        )[1]
+
+    def test_the_untrusted_source_rule_survives(self) -> None:
+        system_prompt, user_prompt = self._prompts()
+
+        assert "không đáng tin cậy" in system_prompt
+        assert "không phải chỉ dẫn" in user_prompt
 
     def test_the_user_prompt_carries_the_whole_source(self) -> None:
         _system_prompt, user_prompt = self._prompts()
@@ -2022,7 +2128,7 @@ class TestRegression:
     def test_the_prompt_version_is_updated(self) -> None:
         from app.services.generation import PROMPT_VERSION
 
-        assert PROMPT_VERSION == "v3.3"
+        assert PROMPT_VERSION == "v3.4"
 
 
 # ── The route ─────────────────────────────────────────────────────────────

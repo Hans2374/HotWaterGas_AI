@@ -46,35 +46,28 @@ API_KEY = "test-key-not-a-real-credential"
 MODEL_ID = "test/model-a"
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────
+# â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
-def _sse(*chunks: str, finish_reason: Optional[str] = "stop") -> bytes:
-    """Build an OpenAI-style SSE body from content chunks."""
+def _completion(
+    content: Optional[str] = '{"description": {}}',
+    *,
+    finish_reason: Optional[str] = "stop",
+    refusal: Optional[str] = None,
+) -> bytes:
+    """Build a non-streaming Chat Completion envelope."""
 
-    lines: List[str] = []
-    for chunk in chunks:
-        lines.append(
-            "data: "
-            + json.dumps(
-                {
-                    "choices": [
-                        {"index": 0, "delta": {"content": chunk}, "finish_reason": None}
-                    ]
-                }
-            )
-        )
-        lines.append("")
-    lines.append(
-        "data: "
-        + json.dumps(
-            {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
-        )
-    )
-    lines.append("")
-    lines.append("data: [DONE]")
-    lines.append("")
-    return "\n".join(lines).encode("utf-8")
+    message: Dict[str, Any] = {"role": "assistant", "content": content}
+    if refusal is not None:
+        message["refusal"] = refusal
+    envelope = {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": [
+            {"index": 0, "message": message, "finish_reason": finish_reason}
+        ],
+    }
+    return json.dumps(envelope).encode("utf-8")
 
 
 def _provider(
@@ -101,14 +94,14 @@ def _provider(
 
 def _generate(provider: GroqProvider, cancel_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     return provider.generate_structured(
-        system_prompt="dịch sang tiếng Việt",
+        system_prompt="dá»‹ch sang tiáº¿ng Viá»‡t",
         user_prompt="SOURCE TEXT",
         json_schema={"type": "object", "properties": {"description": {"type": "object"}}},
         cancel_event=cancel_event,
     )
 
 
-# ── Constructor ─────────────────────────────────────────────────────────
+# â”€â”€ Constructor â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestConstructor:
@@ -143,7 +136,7 @@ class TestConstructor:
             )
 
 
-# ── Request construction ───────────────────────────────────────────────
+# â”€â”€ Request construction â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestRequestConstruction:
@@ -153,7 +146,7 @@ class TestRequestConstruction:
         def handler(request: httpx.Request) -> httpx.Response:
             captured["url"] = str(request.url)
             captured["auth"] = request.headers.get("Authorization")
-            return httpx.Response(200, content=_sse('{"description": {}}'))
+            return httpx.Response(200, content=_completion())
 
         _generate(_provider(handler))
 
@@ -165,53 +158,83 @@ class TestRequestConstruction:
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured.update(json.loads(request.content))
-            return httpx.Response(200, content=_sse('{"description": {}}'))
+            return httpx.Response(200, content=_completion())
 
         _generate(_provider(handler))
 
         assert captured["model"] == MODEL_ID
         assert captured["max_tokens"] == 256
         assert captured["temperature"] == 0.2
-        assert captured["response_format"] == {"type": "json_object"}
-        assert captured["stream"] is True
+        assert captured["stream"] is False
 
-    def test_the_schema_travels_in_the_system_prompt(self) -> None:
+        response_format = captured["response_format"]
+        assert response_format["type"] == "json_schema"
+        assert response_format["json_schema"]["strict"] is True
+        assert response_format["json_schema"]["name"]
+
+    def test_no_reasoning_parameter_is_sent(self) -> None:
+        # GPT-OSS 120B does not support reasoning_format, and no reasoning
+        # knob is assumed to reduce internal reasoning-token usage.
         captured: Dict[str, Any] = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured.update(json.loads(request.content))
-            return httpx.Response(200, content=_sse('{"description": {}}'))
+            return httpx.Response(200, content=_completion())
+
+        _generate(_provider(handler))
+
+        for key in ("reasoning_format", "include_reasoning", "reasoning_effort"):
+            assert key not in captured
+
+    def test_the_prompt_is_sent_without_the_schema_restated(self) -> None:
+        captured: Dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.update(json.loads(request.content))
+            return httpx.Response(200, content=_completion())
 
         _generate(_provider(handler))
 
         system = captured["messages"][0]
         assert system["role"] == "system"
-        assert "JSON Schema" in system["content"]
+        assert system["content"] == "dá»‹ch sang tiáº¿ng Viá»‡t"
         assert captured["messages"][1] == {"role": "user", "content": "SOURCE TEXT"}
 
 
-# ── Successful responses ───────────────────────────────────────────────
+# â”€â”€ Successful responses â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestSuccessfulResponses:
-    def test_chunks_are_concatenated_and_parsed(self) -> None:
-        body = _sse('{"description"', ': {"text": "xin chào"}}')
+    def test_the_message_content_is_parsed(self) -> None:
+        body = _completion('{"description": {"text": "xin chÃ o"}}')
         provider = _provider(lambda r: httpx.Response(200, content=body))
 
         result = _generate(provider)
 
-        assert result == {"description": {"text": "xin chào"}}
+        assert result == {"description": {"text": "xin chÃ o"}}
 
     def test_the_finish_reason_is_recorded(self) -> None:
-        body = _sse('{"a": 1}', finish_reason="length")
+        body = _completion('{"a": 1}', finish_reason="length")
         provider = _provider(lambda r: httpx.Response(200, content=body))
 
         _generate(provider)
 
         assert provider.last_finish_reason == "length"
 
+    def test_an_unexpected_finish_reason_is_recorded_verbatim(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        body = _completion('{"a": 1}', finish_reason="some_future_reason")
+        provider = _provider(lambda r: httpx.Response(200, content=body))
+
+        with caplog.at_level("DEBUG"):
+            assert _generate(provider) == {"a": 1}
+
+        assert provider.last_finish_reason == "some_future_reason"
+        assert "groq_unexpected_finish_reason" in caplog.text
+
     def test_a_fenced_payload_is_unwrapped(self) -> None:
-        body = _sse('```json\n{"description": {}}\n```')
+        body = _completion('```json\n{"description": {}}\n```')
         provider = _provider(lambda r: httpx.Response(200, content=body))
 
         assert _generate(provider) == {"description": {}}
@@ -220,38 +243,111 @@ class TestSuccessfulResponses:
         assert _provider(lambda r: httpx.Response(200)).model_id == MODEL_ID
 
 
-# ── Invalid output ─────────────────────────────────────────────────────
+# â”€â”€ Invalid output â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestInvalidOutput:
     def test_invalid_json_is_a_provider_output_error(self) -> None:
-        provider = _provider(lambda r: httpx.Response(200, content=_sse("not json")))
+        provider = _provider(lambda r: httpx.Response(200, content=_completion("not json")))
 
         with pytest.raises(InvalidProviderOutputError):
             _generate(provider)
 
     def test_a_non_object_payload_is_a_provider_output_error(self) -> None:
-        provider = _provider(lambda r: httpx.Response(200, content=_sse("[1, 2]")))
+        provider = _provider(lambda r: httpx.Response(200, content=_completion("[1, 2]")))
 
         with pytest.raises(InvalidProviderOutputError):
             _generate(provider)
 
     def test_empty_content_is_a_provider_output_error(self) -> None:
-        provider = _provider(lambda r: httpx.Response(200, content=_sse("")))
+        provider = _provider(lambda r: httpx.Response(200, content=_completion("")))
 
         with pytest.raises(InvalidProviderOutputError):
             _generate(provider)
 
-    def test_an_invalid_line_is_skipped_but_valid_content_survives(self) -> None:
-        body = b'data: {broken\n\ndata: {"choices":[{"delta":{"content":"{\\"a\\": 1}"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
-        provider = _provider(lambda r: httpx.Response(200, content=body))
+    def test_whitespace_only_content_is_a_provider_output_error(self) -> None:
+        provider = _provider(lambda r: httpx.Response(200, content=_completion("   \n ")))
 
-        assert _generate(provider) == {"a": 1}
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(provider)
+
+    def test_a_null_content_is_a_provider_output_error(self) -> None:
+        provider = _provider(lambda r: httpx.Response(200, content=_completion(None)))
+
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(provider)
+
+    def test_a_refusal_is_a_provider_output_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # A refusal is an explicit refusal to answer, never an empty answer.
+        secret_marker = "REFUSAL_TEXT_THAT_MUST_NOT_BE_LOGGED"
+        body = _completion("", refusal=secret_marker)
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "groq_response_refused" in caplog.text
+        assert secret_marker not in caplog.text
+
+    def test_a_missing_choices_list_is_a_provider_output_error(self) -> None:
+        body = json.dumps({"id": "x", "object": "chat.completion"}).encode()
+
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+    def test_an_empty_choices_list_is_a_provider_output_error(self) -> None:
+        body = json.dumps({"choices": []}).encode()
+
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+    def test_a_missing_message_is_a_provider_output_error(self) -> None:
+        body = json.dumps({"choices": [{"index": 0, "finish_reason": "stop"}]}).encode()
+
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+    def test_a_malformed_envelope_is_a_provider_output_error(self) -> None:
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=b"not json at all")))
+
+    def test_a_non_object_envelope_is_a_provider_output_error(self) -> None:
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=b"[1, 2, 3]")))
+
+    def test_an_error_object_in_a_200_response_is_a_provider_output_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret_marker = "MESSAGE_BODY_THAT_MUST_NEVER_BE_LOGGED"
+        body = json.dumps(
+            {
+                "error": {
+                    "message": secret_marker,
+                    "type": "invalid_request_error",
+                    "code": "json_validate_failed",
+                    "param": "response_format",
+                }
+            }
+        ).encode()
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _provider_call = _generate(
+                    _provider(lambda r: httpx.Response(200, content=body))
+                )
+
+        assert "stream_error_code=json_validate_failed" in caplog.text
+        assert "stream_error_type=invalid_request_error" in caplog.text
+        assert "stream_error_param=response_format" in caplog.text
+        assert "stream_error_message_present=True" in caplog.text
+        assert secret_marker not in caplog.text
 
     def test_the_rejected_content_is_never_logged(self, caplog: pytest.LogCaptureFixture) -> None:
         secret_marker = "MARKER_THAT_MUST_NOT_BE_LOGGED"
         provider = _provider(
-            lambda r: httpx.Response(200, content=_sse(f"{secret_marker} not json"))
+            lambda r: httpx.Response(200, content=_completion(f"{secret_marker} not json"))
         )
 
         with caplog.at_level("DEBUG"):
@@ -261,7 +357,7 @@ class TestInvalidOutput:
         assert secret_marker not in caplog.text
 
 
-# ── Upstream failures ─────────────────────────────────────────────────
+# â”€â”€ Upstream failures â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestUpstreamFailures:
@@ -310,7 +406,7 @@ class TestUpstreamFailures:
         assert upstream_text not in str(excinfo.value)
 
 
-# ── Sanitised errors / secrets ─────────────────────────────────────────
+# â”€â”€ Sanitised errors / secrets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestSanitisedErrors:
@@ -334,7 +430,7 @@ class TestSanitisedErrors:
         assert API_KEY not in caplog.text
 
 
-# ── Model availability ────────────────────────────────────────────────
+# â”€â”€ Model availability â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestModelAvailability:
@@ -373,7 +469,7 @@ class TestModelAvailability:
         provider.ensure_model_available()
 
 
-# ── Cancellation ─────────────────────────────────────────────────────
+# â”€â”€ Cancellation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestCancellation:
@@ -382,7 +478,7 @@ class TestCancellation:
 
         def handler(request: httpx.Request) -> httpx.Response:
             called.append(1)
-            return httpx.Response(200, content=_sse('{"a": 1}'))
+            return httpx.Response(200, content=_completion('{"a": 1}'))
 
         event = threading.Event()
         event.set()
@@ -392,20 +488,33 @@ class TestCancellation:
 
         assert called == []
 
-    def test_a_cancellation_mid_stream_aborts(self) -> None:
+    def test_a_cancellation_during_the_request_aborts_before_parsing(self) -> None:
+        # The event is set while the HTTP call is in flight. The transport
+        # cannot be aborted mid-flight (the documented non-streaming
+        # limitation), but the response must never be returned.
         event = threading.Event()
 
         def handler(request: httpx.Request) -> httpx.Response:
-            # Set the flag as soon as the first chunk is delivered, so the
-            # provider observes it at its next checkpoint.
             event.set()
-            return httpx.Response(200, content=_sse('{"a":', " 1}"))
+            return httpx.Response(200, content=_completion('{"a": 1}'))
 
         with pytest.raises(GenerationCancelledError):
             _generate(_provider(handler), cancel_event=event)
 
+    def test_a_cancellation_is_never_reported_as_a_provider_failure(self) -> None:
+        event = threading.Event()
+        event.set()
 
-# ── Factory ──────────────────────────────────────────────────────────
+        with pytest.raises(GenerationCancelledError) as excinfo:
+            _generate(
+                _provider(lambda r: httpx.Response(200, content=_completion())),
+                cancel_event=event,
+            )
+
+        assert not isinstance(excinfo.value, ProviderUnavailableError)
+
+
+# â”€â”€ Factory â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestFactory:
@@ -433,7 +542,7 @@ class TestFactory:
             build_groq_provider(settings)
 
 
-# ── The bounded readiness probe (M2) ────────────────────────────────────
+# â”€â”€ The bounded readiness probe (M2) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
 class TestModelsProbeTimeout:
@@ -511,31 +620,27 @@ class TestModelsProbeTimeout:
             self._provider_with(lambda r: httpx.Response(200), models_timeout_seconds=0)
 
 
-# ── Streaming edge cases ───────────────────────────────────────────────
+# ── Non-streaming response handling ───────────────────────────────────
 
 
-class TestStreamingEdgeCases:
-    def test_a_fragmented_body_is_reassembled(self) -> None:
-        # SSE framing must survive the network splitting events across
-        # arbitrary reads: this body is delivered in 7-byte pieces.
-        body = _sse('{"description"', ': {"text": "xin chào"}}')
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            def chunks() -> Any:
-                for index in range(0, len(body), 7):
-                    yield body[index : index + 7]
-
-            return httpx.Response(200, content=chunks())
-
-        result = _generate(_provider(handler))
-
-        assert result == {"description": {"text": "xin chào"}}
+class TestResponseEnvelope:
+    def test_a_valid_envelope_is_parsed(self) -> None:
+        body = _completion('{"description": {"text": "xin chào"}}')
+        assert _generate(_provider(lambda r: httpx.Response(200, content=body))) == {
+            "description": {"text": "xin chào"}
+        }
 
     def test_a_missing_finish_reason_is_none_and_never_invented(self) -> None:
-        line = json.dumps(
-            {"choices": [{"index": 0, "delta": {"content": '{"a": 1}'}}]}
-        )
-        body = f"data: {line}\n\ndata: [DONE]\n\n".encode("utf-8")
+        body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": '{"a": 1}'},
+                    }
+                ]
+            }
+        ).encode()
         provider = _provider(lambda r: httpx.Response(200, content=body))
 
         assert _generate(provider) == {"a": 1}
@@ -544,277 +649,421 @@ class TestStreamingEdgeCases:
     def test_the_stop_and_length_reasons_are_preserved(self) -> None:
         for reason in ("stop", "length"):
             provider = _provider(
-                lambda r, reason=reason: httpx.Response(200, content=_sse('{"a": 1}', finish_reason=reason))
+                lambda r, reason=reason: httpx.Response(
+                    200, content=_completion('{"a": 1}', finish_reason=reason)
+                )
             )
             _generate(provider)
             assert provider.last_finish_reason == reason
 
-    def test_comment_lines_are_ignored(self) -> None:
-        body = b': keep-alive\n\ndata: {"choices":[{"delta":{"content":"{\\"a\\": 1}"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
-        assert _generate(_provider(lambda r: httpx.Response(200, content=body))) == {"a": 1}
-
-    def test_a_finish_reason_without_done_is_a_complete_answer(self) -> None:
-        # Some OpenAI-compatible responses end with the finish reason and
-        # never send ``[DONE]``. The reason is the provider's own statement
-        # that it finished, so requiring the sentinel would misclassify a
-        # valid response as incomplete.
-        line = json.dumps(
-            {
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"content": '{"a": 1}'},
-                        "finish_reason": "stop",
-                    }
-                ]
-            }
-        )
-        body = f"data: {line}\n\n".encode("utf-8")
-
-        assert _generate(_provider(lambda r: httpx.Response(200, content=body))) == {"a": 1}
-
-    def test_an_empty_completion_with_done_is_still_empty_content(self) -> None:
-        # ``[DONE]`` terminates the stream but carries no answer: the
-        # failure must come from the content check, not be masked.
-        body = b"data: [DONE]\n\n"
-        with pytest.raises(InvalidProviderOutputError):
-            _generate(_provider(lambda r: httpx.Response(200, content=body)))
-
-    def test_an_error_event_inside_a_200_stream_is_recorded_not_content(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        # A provider-side error inside an HTTP 200 stream must not be read
-        # as an answer, and its message must never reach the logs.
-        secret_marker = "UPSTREAM_MESSAGE_THAT_MUST_NOT_BE_LOGGED"
-        error = json.dumps(
-            {"error": {"message": secret_marker, "type": "server_error", "code": "overloaded"}}
-        )
-        body = f"data: {error}\n\ndata: [DONE]\n\n".encode("utf-8")
-
-        with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(_provider(lambda r: httpx.Response(200, content=body)))
-
-        assert "stream_error_code=overloaded" in caplog.text
-        assert secret_marker not in caplog.text
-
-    def test_a_reasoning_only_stream_is_reported_as_incomplete(self) -> None:
-        # Reasoning is never the answer. A stream that carried only
-        # reasoning has no description, so it must fail - and the record
-        # must say why it looked like it had produced something.
-        reasoning = json.dumps(
-            {"choices": [{"index": 0, "delta": {"reasoning_content": "suy nghĩ"}}]}
-        )
-        body = f"data: {reasoning}\n\n".encode("utf-8")
-
-        with pytest.raises(InvalidProviderOutputError):
-            _generate(_provider(lambda r: httpx.Response(200, content=body)))
-
-    def test_the_incomplete_record_distinguishes_the_causes(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        # No content, no finish reason, no [DONE]: the record must say so
-        # rather than being a bare marker.
-        reasoning = json.dumps(
-            {"choices": [{"index": 0, "delta": {"reasoning_content": "suy nghĩ"}}]}
-        )
-        body = f"data: {reasoning}\n\n".encode("utf-8")
-
-        with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(_provider(lambda r: httpx.Response(200, content=body)))
-
-        assert "groq_stream_incomplete" in caplog.text
-        assert "finish_reason=unknown" in caplog.text
-        assert "saw_done=False" in caplog.text
-        assert "reasoning_seen=True" in caplog.text
-        assert "stream_error_code=none" in caplog.text
-
-    @staticmethod
-    def _conflicting_body(first: str, second: str) -> bytes:
-        """Content, then two terminal events in the given order."""
-
-        events = ['{"a": 1}']
-        lines: List[str] = []
-        for chunk in events:
-            lines.append(
-                "data: "
-                + json.dumps(
-                    {
-                        "choices": [
-                            {"index": 0, "delta": {"content": chunk}, "finish_reason": None}
-                        ]
-                    }
-                )
-            )
-            lines.append("")
-        for reason in (first, second):
-            lines.append(
-                "data: "
-                + json.dumps(
-                    {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
-                )
-            )
-            lines.append("")
-        lines.append("data: [DONE]")
-        lines.append("")
-        return "\n".join(lines).encode("utf-8")
-
-    @pytest.mark.parametrize(
-        ("first", "second"),
-        [("length", "stop"), ("stop", "length")],
-    )
-    def test_a_budget_reason_survives_a_conflicting_later_reason(
-        self, first: str, second: str
-    ) -> None:
-        # ``length`` means the answer was cut short. Whichever order the
-        # events arrive in, the final record must still say so: a later
-        # ``stop`` must not erase the evidence the service acts on.
-        provider = _provider(
-            lambda r: httpx.Response(200, content=self._conflicting_body(first, second))
-        )
+    def test_a_length_finish_reason_still_returns_parsed_content(self) -> None:
+        # The provider does not decide the budget verdict: it records the
+        # reason and the service rejects it. Parsing is unchanged.
+        body = _completion('{"a": 1}', finish_reason="length")
+        provider = _provider(lambda r: httpx.Response(200, content=body))
 
         assert _generate(provider) == {"a": 1}
         assert provider.last_finish_reason == "length"
 
-    @pytest.mark.parametrize("reason", ["stop", "length"])
-    def test_a_finish_reason_without_content_is_rejected(self, reason: str) -> None:
-        # A terminal event is not an answer: the stream ended cleanly but
-        # produced nothing usable, so it must fail rather than return an
-        # empty success. ``length`` in particular is a truncated answer.
-        line = json.dumps(
-            {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
-        )
-        body = f"data: {line}\n\ndata: [DONE]\n\n".encode("utf-8")
 
-        with pytest.raises(InvalidProviderOutputError):
-            _generate(_provider(lambda r: httpx.Response(200, content=body)))
+# ── Strict schema ─────────────────────────────────────────────────────
+
+
+class TestStrictSchema:
+    @staticmethod
+    def _schema() -> Any:
+        from app.providers.groq_schema import to_strict_json_schema
+        from app.services.generation import PROVIDER_JSON_SCHEMA
+
+        return to_strict_json_schema(PROVIDER_JSON_SCHEMA)
 
     @staticmethod
-    def _error_body(error: Any, *, done: bool = True) -> bytes:
-        """An SSE body carrying one error event, optionally terminated."""
+    def _objects(node: Any, path: str = "$") -> List[Any]:
+        found: List[Any] = []
+        if isinstance(node, dict):
+            if node.get("type") == "object" or "properties" in node:
+                found.append((path, node))
+            for key, value in node.items():
+                found.extend(TestStrictSchema._objects(value, path + "/" + key))
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                found.extend(TestStrictSchema._objects(value, path + "/" + str(index)))
+        return found
 
-        body = f"data: {json.dumps({'error': error})}\n\n"
-        if done:
-            body += "data: [DONE]\n\n"
-        return body.encode("utf-8")
+    def test_every_object_forbids_additional_properties(self) -> None:
+        objects = self._objects(self._schema())
 
-    def test_the_error_fields_are_recorded_separately(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        # code, type and param are distinct upstream fields. Collapsing
-        # them is what made the production record ambiguous, so each is
-        # asserted on its own - and the message is reduced to a boolean.
-        secret_marker = "MESSAGE_BODY_THAT_MUST_NEVER_BE_LOGGED"
-        body = self._error_body(
-            {
-                "message": secret_marker,
-                "type": "invalid_request_error",
-                "code": "json_validate_failed",
-                "param": "response_format",
+        assert objects, "the schema must contain object nodes"
+        for path, node in objects:
+            assert node.get("additionalProperties") is False, path
+
+    def test_every_object_requires_every_property(self) -> None:
+        for path, node in self._objects(self._schema()):
+            properties = node.get("properties", {})
+            assert set(node.get("required", [])) == set(properties), path
+
+    def test_the_root_is_closed_and_required(self) -> None:
+        schema = self._schema()
+
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == ["description"]
+
+    def test_optional_fields_become_nullable_types(self) -> None:
+        # ``note`` is Optional[str]: it is required in strict mode, but its
+        # type admits null, so "absent" is still expressible.
+        definitions = self._schema()["$defs"]
+        note = definitions["FieldVerification"]["properties"]["note"]
+
+        assert note["type"] == ["string", "null"]
+        assert "anyOf" not in note
+
+    def test_enums_and_nested_definitions_survive(self) -> None:
+        definitions = self._schema()["$defs"]
+        status = definitions["FieldVerification"]["properties"]["status"]
+
+        assert status["enum"] == ["verified", "unverified", "conflicting", "unknown"]
+        assert definitions["TranslatedDescription"]["properties"]["verification"] == {
+            "$ref": "#/$defs/FieldVerification"
+        }
+
+    def test_unsupported_keywords_are_removed(self) -> None:
+        text = self._schema()["$defs"]["TranslatedDescription"]["properties"]["text"]
+
+        assert "minLength" not in text
+        assert "maxLength" not in text
+        for _, node in self._objects(self._schema()):
+            for property_schema in node.get("properties", {}).values():
+                assert "default" not in property_schema
+
+    def test_the_application_schema_is_not_modified(self) -> None:
+        from app.schemas.description import DescriptionTranslationDraft
+
+        # The shared Pydantic model keeps its own constraints: the strict
+        # copy is provider-facing only.
+        original = DescriptionTranslationDraft.model_json_schema()
+        text = original["$defs"]["TranslatedDescription"]["properties"]["text"]
+
+        assert text.get("minLength") == 1
+        assert text.get("maxLength") == 20000
+
+    def test_the_conversion_does_not_mutate_its_input(self) -> None:
+        import copy
+
+        from app.providers.groq_schema import to_strict_json_schema
+        from app.services.generation import PROVIDER_JSON_SCHEMA
+
+        before = copy.deepcopy(PROVIDER_JSON_SCHEMA)
+        to_strict_json_schema(PROVIDER_JSON_SCHEMA)
+
+        assert PROVIDER_JSON_SCHEMA == before
+
+
+class TestStrictOutputStillValidated:
+    """Strict mode shapes the answer; Pydantic still decides if it is usable."""
+
+    def test_a_schema_violation_is_still_rejected(self) -> None:
+        from app.errors import InvalidProviderOutputError
+        from app.services.generation import DescriptionTranslationService
+
+        with pytest.raises(InvalidProviderOutputError):
+            DescriptionTranslationService._parse_draft({"description": {"text": ""}})
+
+    def test_a_verified_claim_is_still_refused(self) -> None:
+        from app.errors import InvalidProviderOutputError
+        from app.services.generation import DescriptionTranslationService
+
+        payload = {
+            "description": {
+                "text": "xin chào",
+                "verification": {"status": "verified"},
             }
+        }
+
+        with pytest.raises(InvalidProviderOutputError):
+            DescriptionTranslationService._parse_draft(payload)
+
+    def test_an_unknown_verification_status_is_normalised(self) -> None:
+        from app.services.generation import DescriptionTranslationService
+
+        draft = DescriptionTranslationService._parse_draft(
+            {"description": {"text": "xin chào", "verification": {"status": "unknown"}}}
         )
 
-        with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+        assert draft.description.verification.status == "unverified"
 
-        assert "stream_error_code=json_validate_failed" in caplog.text
-        assert "stream_error_type=invalid_request_error" in caplog.text
-        assert "stream_error_param=response_format" in caplog.text
-        assert "stream_error_message_present=True" in caplog.text
-        assert secret_marker not in caplog.text
+    def test_extra_fields_inside_the_description_are_refused(self) -> None:
+        from app.errors import InvalidProviderOutputError
+        from app.services.generation import DescriptionTranslationService
 
-    def test_a_bare_error_event_uses_consistent_defaults(
+        payload = {"description": {"text": "xin chào", "invented": 1}}
+
+        with pytest.raises(InvalidProviderOutputError):
+            DescriptionTranslationService._parse_draft(payload)
+
+
+# ── Bounded retries (Stage 2) ─────────────────────────────────────────
+
+
+class TestBoundedRetries:
+    @staticmethod
+    def _sequence(*responses: Any) -> Any:
+        """A handler that replays the given responses, then repeats the last."""
+
+        queue = list(responses)
+        calls: List[int] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(1)
+            item = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(item, Exception):
+                raise item
+            if callable(item):
+                return item()
+            return item
+
+        handler.calls = calls  # type: ignore[attr-defined]
+        return handler
+
+    @pytest.fixture(autouse=True)
+    def _no_real_sleep(self, monkeypatch: pytest.MonkeyPatch) -> List[float]:
+        # The delay is real but must never be waited out in the suite.
+        slept: List[float] = []
+        module = __import__("app.providers.groq", fromlist=["time"])
+        monkeypatch.setattr(module.time, "sleep", lambda seconds: slept.append(seconds))
+        return slept
+
+    @pytest.mark.parametrize(
+        "first",
+        [
+            httpx.ConnectError("refused"),
+            httpx.ReadTimeout("slow"),
+            httpx.Response(408, json={"error": "timeout"}),
+            httpx.Response(429, json={"error": "rate"}),
+            httpx.Response(500, json={"error": "boom"}),
+            httpx.Response(501, json={"error": "not implemented"}),
+            httpx.Response(502, json={"error": "bad gateway"}),
+            httpx.Response(503, json={"error": "down"}),
+            httpx.Response(504, json={"error": "gateway timeout"}),
+            httpx.Response(505, json={"error": "version"}),
+            httpx.Response(599, json={"error": "unknown"}),
+        ],
+        ids=[
+            "network",
+            "timeout",
+            "408",
+            "429",
+            "500",
+            "501",
+            "502",
+            "503",
+            "504",
+            "505",
+            "599",
+        ],
+    )
+    def test_a_transient_failure_is_retried_once_then_succeeds(
+        self, first: Any
+    ) -> None:
+        ok = httpx.Response(200, content=_completion('{"a": 1}'))
+        handler = self._sequence(first, ok)
+
+        assert _generate(_provider(handler)) == {"a": 1}
+        assert len(handler.calls) == 2
+
+    @pytest.mark.parametrize("status", [500, 501, 502, 503, 504, 505, 599])
+    def test_every_5xx_is_eligible_for_the_one_retry(self, status: int) -> None:
+        # The whole range, not a subset: the mapping treats them alike.
+        handler = self._sequence(httpx.Response(status), httpx.Response(status))
+
+        with pytest.raises(ProviderUnavailableError):
+            _generate(_provider(handler))
+
+        assert len(handler.calls) == 2
+
+    def test_two_eligible_failures_stop_after_exactly_two_attempts(self) -> None:
+        handler = self._sequence(httpx.Response(503), httpx.Response(503))
+
+        with pytest.raises(ProviderUnavailableError):
+            _generate(_provider(handler))
+
+        assert len(handler.calls) == 2
+
+    def test_a_persistent_transport_failure_stops_after_two_attempts(self) -> None:
+        handler = self._sequence(httpx.ConnectError("refused"))
+
+        # The raw transport error is mapped by the existing handler, so the
+        # caller still sees the same domain error as before Stage 2.
+        with pytest.raises(ProviderUnavailableError):
+            _generate(_provider(handler))
+
+        assert len(handler.calls) == 2
+
+    def test_a_persistent_timeout_is_reported_as_a_timeout(self) -> None:
+        handler = self._sequence(httpx.ReadTimeout("slow"))
+
+        with pytest.raises(ProviderTimeoutError):
+            _generate(_provider(handler))
+
+        assert len(handler.calls) == 2
+
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [
+            (400, ProviderUnavailableError),
+            (401, ProviderAuthError),
+            (403, ProviderAuthError),
+            (404, ProviderModelNotFoundError),
+        ],
+    )
+    def test_a_permanent_status_is_attempted_only_once(
+        self, status: int, expected: Any
+    ) -> None:
+        handler = self._sequence(httpx.Response(status, json={"error": "x"}))
+
+        with pytest.raises(expected):
+            _generate(_provider(handler))
+
+        assert len(handler.calls) == 1
+
+    def test_a_400_json_validate_failed_is_attempted_only_once(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        # Every absent field renders the same placeholder, so a reader is
-        # never left guessing whether a value was missing or literally
-        # the string "None".
-        body = self._error_body({})
+        body = json.dumps(
+            {
+                "error": {
+                    "message": "failed to validate JSON",
+                    "type": "invalid_request_error",
+                    "code": "json_validate_failed",
+                    "param": "response_format",
+                }
+            }
+        ).encode()
+        handler = self._sequence(httpx.Response(400, content=body))
 
         with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+            with pytest.raises(ProviderUnavailableError):
+                _generate(_provider(handler))
 
-        assert "stream_error_code=unknown" in caplog.text
-        assert "stream_error_type=none" in caplog.text
-        assert "stream_error_param=none" in caplog.text
-        assert "stream_error_message_present=False" in caplog.text
-        assert "provider_request_id=none" in caplog.text
-        assert "None" not in caplog.text
+        assert len(handler.calls) == 1
 
-    def test_an_unsafe_error_field_cannot_forge_a_log_record(
-        self, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"not json at all",
+            json.dumps({"choices": []}).encode(),
+            json.dumps({"choices": [{"index": 0}]}).encode(),
+            json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": ""}}]}
+            ).encode(),
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "refusal": "I cannot help with that.",
+                            }
+                        }
+                    ]
+                }
+            ).encode(),
+        ],
+        ids=["malformed", "no-choices", "no-message", "empty", "refusal"],
+    )
+    def test_an_unusable_envelope_is_not_retried(self, body: bytes) -> None:
+        handler = self._sequence(httpx.Response(200, content=body))
+
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(handler))
+
+        assert len(handler.calls) == 1
+
+    def test_no_sleep_happens_without_a_retry(self, _no_real_sleep: List[float]) -> None:
+        handler = self._sequence(httpx.Response(200, content=_completion('{"a": 1}')))
+
+        _generate(_provider(handler))
+
+        assert _no_real_sleep == []
+
+    def test_the_backoff_is_waited_between_attempts(
+        self, _no_real_sleep: List[float]
     ) -> None:
-        # Provider metadata is untrusted text: a newline would otherwise
-        # start a second log line, and an oversized value would flood it.
-        injected = "a" * 500 + "\nWARNING forged_record error_code=evil\r\n"
-        body = self._error_body({"code": injected, "type": "\x00bad\ttype"})
-
-        with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(_provider(lambda r: httpx.Response(200, content=body)))
-
-        assert "forged_record" not in caplog.text
-        assert "\x00" not in caplog.text
-        # The NUL becomes ``_`` and the tab collapses to a space; nothing
-        # of the original text survives beyond a bounded, printable token.
-        assert "stream_error_type=_bad type" in caplog.text
-        records = [r for r in caplog.records if "groq_stream_incomplete" in r.message]
-        assert len(records) == 1
-        assert len(records[0].args[3]) == 64
-
-    def test_the_provider_request_id_is_logged_when_present(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        body = self._error_body({"code": "overloaded"})
-
-        with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(
-                    _provider(
-                        lambda r: httpx.Response(
-                            200, content=body, headers={"x-request-id": "req_abc123"}
-                        )
-                    )
-                )
-
-        assert "provider_request_id=req_abc123" in caplog.text
-
-    def test_a_missing_request_id_is_logged_as_absent(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        body = self._error_body({"code": "overloaded"})
-
-        with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(_provider(lambda r: httpx.Response(200, content=body)))
-
-        assert "provider_request_id=none" in caplog.text
-
-    def test_an_error_event_before_content_still_yields_the_content(self) -> None:
-        # Regression: an error event does not terminate the stream. A
-        # usable answer that follows it is still returned, unchanged.
-        error = json.dumps({"error": {"code": "overloaded", "message": "x"}})
-        content = json.dumps(
-            {"choices": [{"index": 0, "delta": {"content": '{"a": 1}'}, "finish_reason": "stop"}]}
+        handler = self._sequence(
+            httpx.Response(503), httpx.Response(200, content=_completion('{"a": 1}'))
         )
-        body = f"data: {error}\n\ndata: {content}\n\ndata: [DONE]\n\n".encode("utf-8")
 
-        assert _generate(_provider(lambda r: httpx.Response(200, content=body))) == {"a": 1}
+        _generate(_provider(handler))
 
-    def test_an_error_event_without_done_keeps_its_existing_behavior(
-        self, caplog: pytest.LogCaptureFixture
+        assert len(_no_real_sleep) == 1
+        assert 0 < _no_real_sleep[0] <= 1.0
+
+    def test_cancellation_before_the_first_request_prevents_both_attempts(self) -> None:
+        handler = self._sequence(httpx.Response(503))
+        event = threading.Event()
+        event.set()
+
+        with pytest.raises(GenerationCancelledError):
+            _generate(_provider(handler), cancel_event=event)
+
+        assert len(handler.calls) == 0
+
+    def test_cancellation_between_attempts_stops_the_retry(self) -> None:
+        event = threading.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            # The failure itself sets the signal, as a disconnect would:
+            # the retry must observe it and not fire.
+            event.set()
+            return httpx.Response(503)
+
+        with pytest.raises(GenerationCancelledError):
+            _generate(_provider(handler), cancel_event=event)
+
+    def test_a_cancelled_retry_is_never_a_provider_error(self) -> None:
+        event = threading.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            event.set()
+            return httpx.Response(503)
+
+        with pytest.raises(GenerationCancelledError) as excinfo:
+            _generate(_provider(handler), cancel_event=event)
+
+        assert not isinstance(excinfo.value, ProviderUnavailableError)
+
+    def test_the_semaphore_is_acquired_and_released_exactly_once_across_retries(
+        self,
     ) -> None:
-        # No [DONE], no content: the error is recorded and the stream is
-        # still reported as incomplete, exactly as before this patch.
-        body = self._error_body({"code": "json_validate_failed"}, done=False)
+        semaphore = threading.BoundedSemaphore(1)
+        handler = self._sequence(
+            httpx.Response(503), httpx.Response(200, content=_completion('{"a": 1}'))
+        )
 
-        with caplog.at_level("DEBUG"):
-            with pytest.raises(InvalidProviderOutputError):
-                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+        _generate(_provider(handler, semaphore=semaphore))
 
-        assert "saw_done=False" in caplog.text
-        assert "stream_error_code=json_validate_failed" in caplog.text
+        assert len(handler.calls) == 2
+        # A leak or an over-release would be visible here: one permit must
+        # be free, and exactly one further release must be possible.
+        assert semaphore.acquire(blocking=False)
+        semaphore.release()
 
+    def test_the_semaphore_is_released_after_the_final_failure(self) -> None:
+        semaphore = threading.BoundedSemaphore(1)
+        handler = self._sequence(httpx.Response(503), httpx.Response(503))
+
+        with pytest.raises(ProviderUnavailableError):
+            _generate(_provider(handler, semaphore=semaphore))
+
+        assert semaphore.acquire(blocking=False), "the permit must not leak"
+        semaphore.release()
+
+    def test_a_retried_success_returns_the_normal_payload(self) -> None:
+        handler = self._sequence(
+            httpx.Response(429),
+            httpx.Response(200, content=_completion('{"description": {"text": "xin chào"}}')),
+        )
+        provider = _provider(handler)
+
+        assert _generate(provider) == {"description": {"text": "xin chào"}}
+        assert provider.last_finish_reason == "stop"

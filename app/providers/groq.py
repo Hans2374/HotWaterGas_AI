@@ -16,13 +16,16 @@ Design notes
 * **No paid fallback.** The provider never falls back to another backend.
   If Groq is unavailable the call fails with a controlled domain error. In
   particular it never constructs an Ollama provider.
-* **Structured output.** The JSON Schema is sent inside the system prompt
-  and the response format is constrained to a JSON object. See the module
-  constant :data:`RESPONSE_FORMAT` for why strict schema mode is not used.
-* **Streaming, so a cancellation can actually stop the generation.** The
-  request is made with ``stream: true`` and consumed as server-sent
-  events. This mirrors the Ollama adapter: the non-streaming form cannot be
-  aborted while the model is working.
+* **Structured output.** The JSON Schema is enforced by the provider: the
+  request uses Strict Structured Outputs (``response_format`` of type
+  ``json_schema`` with ``strict: true``) over a schema converted to Groq's
+  strict dialect. The application's Pydantic models remain the final gate,
+  because a strict schema guarantees the shape of a document, never the
+  truth of its contents.
+* **Non-streaming.** The request is made with ``stream: false``. Strict
+  structured outputs are what make the answer reliable, and a cancellation
+  is still observed before the request and after the response - the abort
+  granularity the transport allows. See :meth:`GroqProvider.generate_structured`.
 * **Bounded concurrency.** A process-wide bounded semaphore caps the number
   of simultaneous upstream calls. It is a ``threading`` primitive because
   generation runs in a worker thread (``asyncio.to_thread``), not on the
@@ -36,6 +39,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -52,6 +56,7 @@ from app.errors import (
     ProviderUnavailableError,
 )
 from app.providers.base import StructuredProvider
+from app.providers.groq_schema import to_strict_json_schema
 
 logger = logging.getLogger(__name__)
 
@@ -66,12 +71,32 @@ MODELS_PATH = "/models"
 #: proxy can redirect it; the value never carries a credential.
 DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 
-#: Finish reasons meaning the generation budget cut the answer short. Once
-#: one is seen it is kept: the service rejects an exhausted budget, and a
-#: later reason in the same stream must not erase the evidence. Mirrors the
-#: service's own set rather than importing it - a provider must not depend
-#: on the generation layer.
-_BUDGET_FINISH_REASONS = frozenset({"length"})
+#: Finish reasons the provider can report for a completed call.
+#:
+#: ``stop`` is a natural finish and ``length`` means the generation budget
+#: cut the answer short - the service rejects that one. Anything else is
+#: logged, because an unrecognised reason is the only signal that the
+#: provider changed its vocabulary.
+_KNOWN_FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "function_call"})
+
+#: Total attempts for one generation request: the initial call plus at most
+#: one retry. Deliberately not configurable - a retry storm is worse than a
+#: failure, and the caller already sees a retryable HTTP status.
+_MAX_ATTEMPTS = 2
+
+#: Delay between attempts. Short and fixed: long enough to let a transient
+#: blip clear, short enough that the caller's own timeout still dominates.
+_RETRY_BACKOFF_SECONDS = 0.5
+
+#: HTTP statuses that indicate a transient condition. 408 and 429 are the
+#: client-visible "try again" answers, and every 5xx is the provider failing
+#: to serve - the whole range, not a hand-picked subset, because the mapping
+#: treats them all alike. Every other status is permanent for this request
+#: (400 malformed, 401/403 credential, 404 model) and is never retried.
+def _is_retryable_status(status_code: int) -> bool:
+    """Whether a status is worth one more attempt."""
+
+    return status_code in (408, 429) or 500 <= status_code <= 599
 
 #: Longest provider-controlled string kept for a diagnostic. Error codes and
 #: request ids are short; anything longer is a payload, not an identifier.
@@ -99,21 +124,28 @@ def _diagnostic_value(value: Any) -> str:
     text = text[:_DIAGNOSTIC_MAX_CHARS]
     return text or _DIAGNOSTIC_MISSING
 
-#: The response format sent on every call.
-#:
-#: ``json_object`` is used rather than strict JSON Schema mode. The
-#: application's draft schema is a Pydantic model whose fields carry
-#: defaults, ``max_length``/``min_length`` bounds, an enum, and an
-#: ``after``-validator that rewrites ``verification.status``. Strict schema
-#: mode requires every property to be required and additionalProperties to
-#: be false, and it does not support the string-length keywords or
-#: server-side defaults. Emitting the schema verbatim would therefore be
-#: rejected, and rewriting it to fit would weaken the validation that the
-#: application performs anyway after parsing. The shape guarantee is
-#: instead provided by ``json_object`` plus the schema in the prompt, and
-#: the real validation stays in the application
-#: (``DescriptionTranslationDraft.model_validate``).
-RESPONSE_FORMAT: Dict[str, str] = {"type": "json_object"}
+#: The name Groq records for the strict schema. It is an identifier only.
+RESPONSE_SCHEMA_NAME = "description_translation"
+
+
+def build_response_format(json_schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the Strict Structured Outputs ``response_format`` object.
+
+    The schema is converted to Groq's strict dialect first (see
+    :mod:`app.providers.groq_schema`): the application's own schema is not
+    valid there, and it is left untouched. ``strict`` is what makes the
+    provider enforce the shape, so the returned document is a guarantee
+    about structure - never about content.
+    """
+
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": RESPONSE_SCHEMA_NAME,
+            "strict": True,
+            "schema": to_strict_json_schema(json_schema),
+        },
+    }
 
 
 class ProviderRateLimitExceededByCapacity(ProviderRateLimitError):
@@ -325,12 +357,14 @@ class GroqProvider:
 
         Raises an :class:`app.errors.ProviderError` subclass on failure.
 
-        The request is streamed so the cancellation can be observed *while*
-        the model is working: with a non-streaming request the client learns
-        nothing until the whole answer has arrived, so the abort would only
-        stop the download, not the inference. The accumulated deltas are
-        reassembled into the same envelope shape a non-streaming response
-        would have produced, so a single parsing path serves both.
+        The request is **non-streaming** and the response format is a strict
+        JSON Schema, so the provider enforces the shape of the answer. The
+        trade-off is cancellation granularity: with no incremental events,
+        the cancellation can only be observed before the request and after
+        the response arrives, not while the model is generating. That is
+        exactly what the ``StructuredProvider`` contract allows - a provider
+        that cannot abort the upstream work is not wrong, it just cannot do
+        more than the transport permits.
         """
 
         # A cancellation that arrived before the request must not start a
@@ -364,165 +398,26 @@ class GroqProvider:
         json_schema: Dict[str, Any],
         cancel_event: Optional[threading.Event],
     ) -> Dict[str, Any]:
-        """Issue the streamed request while holding the concurrency permit."""
+        """Issue the request while holding the concurrency permit."""
 
         payload: Dict[str, Any] = {
             "model": self._model_id,
-            "stream": True,
-            "response_format": RESPONSE_FORMAT,
+            "stream": False,
+            "response_format": build_response_format(json_schema),
             "temperature": self._temperature,
             "max_tokens": self._max_tokens,
             "messages": [
-                # The schema travels with the system prompt because the
-                # response format is ``json_object``, not strict schema
-                # mode. It is an instruction to the model, never a
-                # guarantee, and the application validates the result.
-                {
-                    "role": "system",
-                    "content": (
-                        f"{system_prompt}\n\n"
-                        "Return exactly one JSON object that conforms to this "
-                        "JSON Schema:\n"
-                        f"{json.dumps(json_schema, ensure_ascii=False, sort_keys=True)}"
-                    ),
-                },
+                # The schema is enforced by ``response_format``, so it is
+                # no longer restated in the prompt: one copy is the
+                # authority, and a second could disagree with it.
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
 
-        content_parts: List[str] = []
-        finish_reason: Optional[str] = None
-        saw_done = False
-        # Observability only, never content: whether the provider streamed
-        # anything we deliberately discard, and whether it signalled an
-        # error inside an HTTP 200 response.
-        reasoning_seen = False
-        stream_error_code: Optional[str] = None
-        # Kept separate from the code above: the two are different fields
-        # upstream, and the log alone must say which one it saw. The
-        # message itself is never retained - only whether one was sent.
-        stream_error_type: Optional[str] = None
-        stream_error_param: Optional[str] = None
-        stream_error_message_present = False
-        provider_request_id: Optional[str] = None
-
         try:
-            with self._client.stream(
-                "POST",
-                f"{self._base_url}{CHAT_PATH}",
-                json=payload,
-                headers=self._headers(),
-                timeout=self._request_timeout,
-            ) as response:
-                if response.status_code in (401, 403):
-                    logger.warning("groq_unauthorized status=%s", response.status_code)
-                    raise ProviderAuthError(
-                        "The GroqCloud API rejected the configured credential."
-                    )
-
-                if response.status_code == 404:
-                    # A missing model is reported as 404. The body echoes
-                    # the model id and is not propagated.
-                    logger.warning("groq_model_not_found model_id=%s", self._model_id)
-                    self._known_models = None
-                    raise ProviderModelNotFoundError(
-                        "The configured model is not available on the GroqCloud account."
-                    )
-
-                if response.status_code == 429:
-                    logger.warning("groq_rate_limited status=429")
-                    raise ProviderRateLimitError(
-                        "The GroqCloud API is rate-limiting requests."
-                    )
-
-                if response.status_code >= 400:
-                    logger.warning("groq_http_error status=%s", response.status_code)
-                    raise ProviderUnavailableError(
-                        "The GroqCloud API returned an error."
-                    )
-
-                # Only this header is read, and only for diagnostics: it
-                # identifies the upstream request without carrying any of
-                # its content. Everything else is left untouched.
-                provider_request_id = _diagnostic_value(
-                    response.headers.get("x-request-id")
-                )
-
-                for line in response.iter_lines():
-                    # The cancellation checkpoint. It runs once per streamed
-                    # line, so the abort happens within one chunk of the
-                    # signal - while the model is still generating. Leaving
-                    # the ``with`` block closes the socket.
-                    self._raise_if_cancelled(cancel_event)
-
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith(":"):
-                        continue
-                    if not stripped.startswith("data:"):
-                        continue
-
-                    data = stripped[len("data:") :].strip()
-                    if data == "[DONE]":
-                        saw_done = True
-                        break
-
-                    try:
-                        decoded = json.loads(data)
-                    except (ValueError, json.JSONDecodeError):
-                        # An unreadable intermediate event does not
-                        # necessarily make the answer unusable.
-                        logger.warning("groq_stream_invalid_json")
-                        continue
-
-                    if not isinstance(decoded, dict):
-                        continue
-
-                    # An error object inside an HTTP 200 stream is a
-                    # provider-side failure, not a malformed chunk. Its
-                    # code and type are safe to record; its message and
-                    # body are not.
-                    upstream_error = decoded.get("error")
-                    if isinstance(upstream_error, dict):
-                        code = upstream_error.get("code")
-                        kind = upstream_error.get("type")
-                        stream_error_code = str(
-                            code if code is not None else (kind or "unknown")
-                        )
-                        # Recorded separately and never verbatim: the
-                        # message is reduced to its presence, and param is
-                        # bounded like the rest.
-                        stream_error_type = upstream_error.get("type")
-                        stream_error_param = upstream_error.get("param")
-                        stream_error_message_present = bool(
-                            upstream_error.get("message")
-                        )
-                        continue
-
-                    choices = decoded.get("choices")
-                    if not isinstance(choices, list) or not choices:
-                        continue
-
-                    choice = choices[0]
-                    if not isinstance(choice, dict):
-                        continue
-
-                    delta = choice.get("delta")
-                    if isinstance(delta, dict):
-                        piece = delta.get("content")
-                        if isinstance(piece, str) and piece:
-                            content_parts.append(piece)
-                        elif delta.get("reasoning_content") or delta.get("reasoning"):
-                            # Recorded, never used as the answer.
-                            reasoning_seen = True
-
-                    reason = choice.get("finish_reason")
-                    if isinstance(reason, str) and reason:
-                        # A budget reason is sticky. It means the answer was
-                        # cut short, and a later ``stop`` cannot make that
-                        # untrue - last-wins would let a contradictory
-                        # stream hide an exhausted budget from the service.
-                        if finish_reason not in _BUDGET_FINISH_REASONS:
-                            finish_reason = reason
+            response = self._post_with_retries(payload, cancel_event)
+            envelope = self._read_envelope(response)
 
         except GenerationCancelledError:
             raise
@@ -546,44 +441,244 @@ class GroqProvider:
                 "The GroqCloud API is currently unavailable."
             ) from exc
 
-        # A cancellation that landed between the last chunk and here is
+        # A cancellation that landed while the request was in flight is
         # still a cancellation: the result must not be handed back.
         self._raise_if_cancelled(cancel_event)
 
+        finish_reason = envelope["finish_reason"]
         # Recorded before parsing, so it survives an unusable payload. That
         # is exactly the case it matters in: ``length`` distinguishes a
         # truncated answer from a malformed one.
         self._last_finish_reason = finish_reason
 
-        # A stream that ended with an explicit finish reason is a complete
-        # answer even when ``[DONE]`` never arrived: the reason is the
-        # provider's own statement that it finished. Requiring the sentinel
-        # as well would classify a valid response as incomplete.
-        terminated = saw_done or finish_reason is not None
-
-        if not content_parts and (stream_error_code is not None or not terminated):
-            # The cause is recorded so the failure is diagnosable from the
-            # logs alone. Nothing here is content: an error code, a
-            # boolean, and a bounded count.
+        if finish_reason is not None and finish_reason not in _KNOWN_FINISH_REASONS:
             logger.warning(
-                "groq_stream_incomplete finish_reason=%s saw_done=%s "
-                "reasoning_seen=%s stream_error_code=%s stream_error_type=%s "
-                "stream_error_param=%s stream_error_message_present=%s "
-                "provider_request_id=%s",
-                finish_reason or "unknown",
-                saw_done,
-                reasoning_seen,
-                _diagnostic_value(stream_error_code),
-                _diagnostic_value(stream_error_type),
-                _diagnostic_value(stream_error_param),
-                stream_error_message_present,
-                _diagnostic_value(provider_request_id),
+                "groq_unexpected_finish_reason finish_reason=%s",
+                _diagnostic_value(finish_reason),
+            )
+
+        return self._extract_payload(envelope["content"])
+
+    def _post_with_retries(
+        self,
+        payload: Dict[str, Any],
+        cancel_event: Optional[threading.Event],
+    ) -> httpx.Response:
+        """POST the completion, retrying only genuinely transient failures.
+
+        The policy is deliberately narrow and bounded: at most
+        :data:`_MAX_ATTEMPTS` attempts, with a short fixed backoff between
+        them. Retry eligibility is decided from the *underlying* cause - the
+        status code or the transport exception - never from the domain
+        exception that wraps it. ``ProviderUnavailableError`` in particular
+        covers both a retryable 503 and a permanent 400, so retrying it
+        indiscriminately would replay requests that can never succeed.
+
+        Cancellation is checked before the first attempt and again before
+        each retry: a cancelled generation must stop promptly rather than
+        finish its retries first. The concurrency permit is *not* touched
+        here - it is held for the whole call by the caller, so a retry never
+        acquires a second one.
+        """
+
+        last_transport_error: Optional[BaseException] = None
+
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            self._raise_if_cancelled(cancel_event)
+
+            try:
+                response = self._client.post(
+                    f"{self._base_url}{CHAT_PATH}",
+                    json=payload,
+                    headers=self._headers(),
+                    timeout=self._request_timeout,
+                )
+            except httpx.HTTPError as exc:
+                # A transport failure is transient by nature: the request
+                # may simply not have reached the provider.
+                last_transport_error = exc
+                if attempt < _MAX_ATTEMPTS:
+                    logger.warning(
+                        "groq_request_retry attempt=%s error_type=%s",
+                        attempt,
+                        type(exc).__name__,
+                    )
+                    self._backoff(cancel_event)
+                    continue
+                raise
+
+            if _is_retryable_status(response.status_code) and attempt < _MAX_ATTEMPTS:
+                logger.warning(
+                    "groq_response_retry attempt=%s status=%s",
+                    attempt,
+                    response.status_code,
+                )
+                self._backoff(cancel_event)
+                continue
+
+            # Either a success, or a non-retryable status, or the last
+            # attempt: the existing mapping decides what happens next.
+            self._raise_for_status(response)
+            return response
+
+        # Unreachable in practice: the loop either returns or raises.
+        raise ProviderUnavailableError(  # pragma: no cover - defensive
+            "The GroqCloud API is currently unavailable."
+        ) from last_transport_error
+
+    @staticmethod
+    def _backoff(cancel_event: Optional[threading.Event]) -> None:
+        """Wait the fixed retry delay, unless a cancellation is pending.
+
+        The wait is short and fixed so it is deterministic under test: the
+        tests patch :func:`time.sleep` and assert on the calls rather than
+        waiting in real time. Cancellation is re-checked by the caller at
+        the top of the next attempt, so a signal that arrives during the
+        wait still stops the retry.
+        """
+
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        time.sleep(_RETRY_BACKOFF_SECONDS)
+
+    def _raise_for_status(self, response: httpx.Response) -> None:
+        """Map an error status onto the existing domain hierarchy."""
+
+        if response.status_code in (401, 403):
+            logger.warning("groq_unauthorized status=%s", response.status_code)
+            raise ProviderAuthError(
+                "The GroqCloud API rejected the configured credential."
+            )
+
+        if response.status_code == 404:
+            # A missing model is reported as 404. The body echoes the
+            # model id and is not propagated.
+            logger.warning("groq_model_not_found model_id=%s", self._model_id)
+            self._known_models = None
+            raise ProviderModelNotFoundError(
+                "The configured model is not available on the GroqCloud account."
+            )
+
+        if response.status_code == 429:
+            logger.warning("groq_rate_limited status=429")
+            raise ProviderRateLimitError(
+                "The GroqCloud API is rate-limiting requests."
+            )
+
+        if response.status_code >= 400:
+            logger.warning("groq_http_error status=%s", response.status_code)
+            raise ProviderUnavailableError("The GroqCloud API returned an error.")
+
+    def _read_envelope(self, response: httpx.Response) -> Dict[str, Any]:
+        """Return ``{"content", "finish_reason"}`` from a Chat Completion.
+
+        Every shape Groq can answer with is handled explicitly. A refusal,
+        a missing message and an empty content are all *failures*, never an
+        empty success: the caller cannot tell them apart from a good answer
+        otherwise.
+
+        Nothing from the body is logged - only which check failed and the
+        bounded, non-content fields that identify the cause.
+        """
+
+        request_id = _diagnostic_value(response.headers.get("x-request-id"))
+
+        try:
+            document = response.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "groq_response_invalid_json provider_request_id=%s", request_id
+            )
+            raise InvalidProviderOutputError(
+                "The GroqCloud API returned an unreadable response."
+            ) from exc
+
+        if not isinstance(document, dict):
+            logger.warning(
+                "groq_response_not_object provider_request_id=%s", request_id
             )
             raise InvalidProviderOutputError(
                 "The GroqCloud API returned an unreadable response."
             )
 
-        return self._extract_payload("".join(content_parts))
+        # A provider-side error can arrive with HTTP 200. Its code and type
+        # are safe to record; its message and body are not.
+        upstream_error = document.get("error")
+        if isinstance(upstream_error, dict):
+            code = upstream_error.get("code")
+            kind = upstream_error.get("type")
+            logger.warning(
+                "groq_response_error provider_request_id=%s stream_error_code=%s "
+                "stream_error_type=%s stream_error_param=%s "
+                "stream_error_message_present=%s",
+                request_id,
+                _diagnostic_value(code if code is not None else (kind or "unknown")),
+                _diagnostic_value(kind),
+                _diagnostic_value(upstream_error.get("param")),
+                bool(upstream_error.get("message")),
+            )
+            raise InvalidProviderOutputError(
+                "The GroqCloud API returned an unreadable response."
+            )
+
+        choices = document.get("choices")
+        if not isinstance(choices, list) or not choices:
+            logger.warning(
+                "groq_response_no_choices provider_request_id=%s", request_id
+            )
+            raise InvalidProviderOutputError(
+                "The GroqCloud API returned no choices."
+            )
+
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            logger.warning(
+                "groq_response_invalid_choice provider_request_id=%s", request_id
+            )
+            raise InvalidProviderOutputError(
+                "The GroqCloud API returned an unreadable response."
+            )
+
+        reason = choice.get("finish_reason")
+        finish_reason = reason if isinstance(reason, str) and reason else None
+
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            logger.warning(
+                "groq_response_missing_message provider_request_id=%s "
+                "finish_reason=%s",
+                request_id,
+                finish_reason or "unknown",
+            )
+            raise InvalidProviderOutputError(
+                "The GroqCloud API returned no message."
+            )
+
+        # A refusal is an explicit refusal to answer, not an empty answer.
+        refusal = message.get("refusal")
+        if isinstance(refusal, str) and refusal:
+            logger.warning(
+                "groq_response_refused provider_request_id=%s finish_reason=%s",
+                request_id,
+                finish_reason or "unknown",
+            )
+            raise InvalidProviderOutputError(
+                "The GroqCloud API refused to produce a response."
+            )
+
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            logger.warning(
+                "groq_response_empty_content provider_request_id=%s "
+                "finish_reason=%s",
+                request_id,
+                finish_reason or "unknown",
+            )
+            raise InvalidProviderOutputError(
+                "The GroqCloud API returned no content."
+            )
+
+        return {"content": content, "finish_reason": finish_reason}
 
     @staticmethod
     def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
@@ -694,7 +789,8 @@ __all__ = [
     "CHAT_PATH",
     "MODELS_PATH",
     "DEFAULT_BASE_URL",
-    "RESPONSE_FORMAT",
+    "RESPONSE_SCHEMA_NAME",
+    "build_response_format",
     "StructuredProvider",
     "GroqProvider",
     "ProviderRateLimitExceededByCapacity",
