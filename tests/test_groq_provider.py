@@ -553,3 +553,140 @@ class TestStreamingEdgeCases:
         body = b': keep-alive\n\ndata: {"choices":[{"delta":{"content":"{\\"a\\": 1}"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
         assert _generate(_provider(lambda r: httpx.Response(200, content=body))) == {"a": 1}
 
+    def test_a_finish_reason_without_done_is_a_complete_answer(self) -> None:
+        # Some OpenAI-compatible responses end with the finish reason and
+        # never send ``[DONE]``. The reason is the provider's own statement
+        # that it finished, so requiring the sentinel would misclassify a
+        # valid response as incomplete.
+        line = json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": '{"a": 1}'},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        )
+        body = f"data: {line}\n\n".encode("utf-8")
+
+        assert _generate(_provider(lambda r: httpx.Response(200, content=body))) == {"a": 1}
+
+    def test_an_empty_completion_with_done_is_still_empty_content(self) -> None:
+        # ``[DONE]`` terminates the stream but carries no answer: the
+        # failure must come from the content check, not be masked.
+        body = b"data: [DONE]\n\n"
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+    def test_an_error_event_inside_a_200_stream_is_recorded_not_content(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # A provider-side error inside an HTTP 200 stream must not be read
+        # as an answer, and its message must never reach the logs.
+        secret_marker = "UPSTREAM_MESSAGE_THAT_MUST_NOT_BE_LOGGED"
+        error = json.dumps(
+            {"error": {"message": secret_marker, "type": "server_error", "code": "overloaded"}}
+        )
+        body = f"data: {error}\n\ndata: [DONE]\n\n".encode("utf-8")
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "stream_error_code=overloaded" in caplog.text
+        assert secret_marker not in caplog.text
+
+    def test_a_reasoning_only_stream_is_reported_as_incomplete(self) -> None:
+        # Reasoning is never the answer. A stream that carried only
+        # reasoning has no description, so it must fail - and the record
+        # must say why it looked like it had produced something.
+        reasoning = json.dumps(
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "suy nghĩ"}}]}
+        )
+        body = f"data: {reasoning}\n\n".encode("utf-8")
+
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+    def test_the_incomplete_record_distinguishes_the_causes(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # No content, no finish reason, no [DONE]: the record must say so
+        # rather than being a bare marker.
+        reasoning = json.dumps(
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "suy nghĩ"}}]}
+        )
+        body = f"data: {reasoning}\n\n".encode("utf-8")
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "groq_stream_incomplete" in caplog.text
+        assert "finish_reason=unknown" in caplog.text
+        assert "saw_done=False" in caplog.text
+        assert "reasoning_seen=True" in caplog.text
+        assert "stream_error_code=none" in caplog.text
+
+    @staticmethod
+    def _conflicting_body(first: str, second: str) -> bytes:
+        """Content, then two terminal events in the given order."""
+
+        events = ['{"a": 1}']
+        lines: List[str] = []
+        for chunk in events:
+            lines.append(
+                "data: "
+                + json.dumps(
+                    {
+                        "choices": [
+                            {"index": 0, "delta": {"content": chunk}, "finish_reason": None}
+                        ]
+                    }
+                )
+            )
+            lines.append("")
+        for reason in (first, second):
+            lines.append(
+                "data: "
+                + json.dumps(
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+                )
+            )
+            lines.append("")
+        lines.append("data: [DONE]")
+        lines.append("")
+        return "\n".join(lines).encode("utf-8")
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("length", "stop"), ("stop", "length")],
+    )
+    def test_a_budget_reason_survives_a_conflicting_later_reason(
+        self, first: str, second: str
+    ) -> None:
+        # ``length`` means the answer was cut short. Whichever order the
+        # events arrive in, the final record must still say so: a later
+        # ``stop`` must not erase the evidence the service acts on.
+        provider = _provider(
+            lambda r: httpx.Response(200, content=self._conflicting_body(first, second))
+        )
+
+        assert _generate(provider) == {"a": 1}
+        assert provider.last_finish_reason == "length"
+
+    @pytest.mark.parametrize("reason", ["stop", "length"])
+    def test_a_finish_reason_without_content_is_rejected(self, reason: str) -> None:
+        # A terminal event is not an answer: the stream ended cleanly but
+        # produced nothing usable, so it must fail rather than return an
+        # empty success. ``length`` in particular is a truncated answer.
+        line = json.dumps(
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+        )
+        body = f"data: {line}\n\ndata: [DONE]\n\n".encode("utf-8")
+
+        with pytest.raises(InvalidProviderOutputError):
+            _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
