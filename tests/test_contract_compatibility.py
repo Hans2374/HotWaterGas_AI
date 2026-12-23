@@ -41,8 +41,17 @@ class TestRouteContract:
         assert LEGACY_PATH == "/generate-v3"
 
     def test_the_canonical_route_is_registered(self, client: TestClient) -> None:
-        paths = {route.path for route in client.app.routes if hasattr(route, "path")}
+        # The registered routes are asserted through the published OpenAPI
+        # document rather than through ``app.routes``: on current FastAPI a
+        # mounted router appears as an internal container object with no
+        # ``.path``, so filtering the route table for paths tests the
+        # framework's internals instead of this application's contract.
+        paths = client.app.openapi()["paths"]
         assert "/internal/descriptions/generate" in paths
+        # The endpoint is a POST, and the path alone would still pass if
+        # the method were changed or dropped.
+        operations = paths["/internal/descriptions/generate"]
+        assert "post" in operations
 
     def test_the_legacy_alias_is_still_routable(self, client: TestClient) -> None:
         # 401 (not 404) proves the route exists and only auth failed.

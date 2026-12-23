@@ -44,7 +44,11 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from app.config import DEFAULT_GROQ_MODELS_TIMEOUT_SECONDS, Settings
+from app.config import (
+    DEFAULT_GROQ_MAX_TOKENS,
+    DEFAULT_GROQ_MODELS_TIMEOUT_SECONDS,
+    Settings,
+)
 from app.errors import (
     GenerationCancelledError,
     InvalidProviderOutputError,
@@ -171,7 +175,7 @@ class GroqProvider:
         request_timeout_seconds: int,
         connect_timeout_seconds: int = 5,
         models_timeout_seconds: int = DEFAULT_GROQ_MODELS_TIMEOUT_SECONDS,
-        max_tokens: int = 4096,
+        max_tokens: int = DEFAULT_GROQ_MAX_TOKENS,
         temperature: float = 0.2,
         max_concurrency: int = 2,
         client: Optional[httpx.Client] = None,

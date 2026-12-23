@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from app.config import Settings
+from app.config import DEFAULT_GROQ_MAX_TOKENS, Settings
 
 
 class TestDefaults:
@@ -240,4 +240,45 @@ class TestGenerationBudgetSettings:
     ) -> None:
         monkeypatch.setenv("OLLAMA_NUM_PREDICT", "1024")
         assert Settings().ollama_num_predict == 1024
+
+
+class TestGroqGenerationBudget:
+    """The Groq output budget matches the validated production setting.
+
+    The budget is a resource limit, not a length target: a translation
+    follows its source. It is sized so the longest accepted source can
+    finish rather than being cut off, and ``8192`` is the value a full
+    production generation succeeded with.
+    """
+
+    def test_the_groq_budget_default_is_8192(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("GROQ_MAX_TOKENS", raising=False)
+        assert Settings().groq_max_tokens == 8192
+
+    def test_the_groq_budget_default_constant_is_8192(self) -> None:
+        assert DEFAULT_GROQ_MAX_TOKENS == 8192
+
+    def test_the_groq_provider_defaults_to_the_canonical_budget(self) -> None:
+        # The provider must not carry a second, divergent copy of the
+        # number: its constructor default is the configuration constant.
+        import inspect
+
+        from app.providers.groq import GroqProvider
+
+        default = inspect.signature(GroqProvider).parameters["max_tokens"].default
+        assert default == DEFAULT_GROQ_MAX_TOKENS
+
+    def test_the_groq_budget_is_honoured_from_the_environment(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROQ_MAX_TOKENS", "2048")
+        assert Settings().groq_max_tokens == 2048
+
+    def test_an_operator_may_raise_the_groq_budget(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROQ_MAX_TOKENS", "16384")
+        assert Settings().groq_max_tokens == 16384
 
