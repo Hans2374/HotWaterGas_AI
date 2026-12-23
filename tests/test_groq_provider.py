@@ -690,3 +690,131 @@ class TestStreamingEdgeCases:
         with pytest.raises(InvalidProviderOutputError):
             _generate(_provider(lambda r: httpx.Response(200, content=body)))
 
+    @staticmethod
+    def _error_body(error: Any, *, done: bool = True) -> bytes:
+        """An SSE body carrying one error event, optionally terminated."""
+
+        body = f"data: {json.dumps({'error': error})}\n\n"
+        if done:
+            body += "data: [DONE]\n\n"
+        return body.encode("utf-8")
+
+    def test_the_error_fields_are_recorded_separately(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # code, type and param are distinct upstream fields. Collapsing
+        # them is what made the production record ambiguous, so each is
+        # asserted on its own - and the message is reduced to a boolean.
+        secret_marker = "MESSAGE_BODY_THAT_MUST_NEVER_BE_LOGGED"
+        body = self._error_body(
+            {
+                "message": secret_marker,
+                "type": "invalid_request_error",
+                "code": "json_validate_failed",
+                "param": "response_format",
+            }
+        )
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "stream_error_code=json_validate_failed" in caplog.text
+        assert "stream_error_type=invalid_request_error" in caplog.text
+        assert "stream_error_param=response_format" in caplog.text
+        assert "stream_error_message_present=True" in caplog.text
+        assert secret_marker not in caplog.text
+
+    def test_a_bare_error_event_uses_consistent_defaults(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Every absent field renders the same placeholder, so a reader is
+        # never left guessing whether a value was missing or literally
+        # the string "None".
+        body = self._error_body({})
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "stream_error_code=unknown" in caplog.text
+        assert "stream_error_type=none" in caplog.text
+        assert "stream_error_param=none" in caplog.text
+        assert "stream_error_message_present=False" in caplog.text
+        assert "provider_request_id=none" in caplog.text
+        assert "None" not in caplog.text
+
+    def test_an_unsafe_error_field_cannot_forge_a_log_record(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Provider metadata is untrusted text: a newline would otherwise
+        # start a second log line, and an oversized value would flood it.
+        injected = "a" * 500 + "\nWARNING forged_record error_code=evil\r\n"
+        body = self._error_body({"code": injected, "type": "\x00bad\ttype"})
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "forged_record" not in caplog.text
+        assert "\x00" not in caplog.text
+        # The NUL becomes ``_`` and the tab collapses to a space; nothing
+        # of the original text survives beyond a bounded, printable token.
+        assert "stream_error_type=_bad type" in caplog.text
+        records = [r for r in caplog.records if "groq_stream_incomplete" in r.message]
+        assert len(records) == 1
+        assert len(records[0].args[3]) == 64
+
+    def test_the_provider_request_id_is_logged_when_present(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        body = self._error_body({"code": "overloaded"})
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(
+                    _provider(
+                        lambda r: httpx.Response(
+                            200, content=body, headers={"x-request-id": "req_abc123"}
+                        )
+                    )
+                )
+
+        assert "provider_request_id=req_abc123" in caplog.text
+
+    def test_a_missing_request_id_is_logged_as_absent(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        body = self._error_body({"code": "overloaded"})
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "provider_request_id=none" in caplog.text
+
+    def test_an_error_event_before_content_still_yields_the_content(self) -> None:
+        # Regression: an error event does not terminate the stream. A
+        # usable answer that follows it is still returned, unchanged.
+        error = json.dumps({"error": {"code": "overloaded", "message": "x"}})
+        content = json.dumps(
+            {"choices": [{"index": 0, "delta": {"content": '{"a": 1}'}, "finish_reason": "stop"}]}
+        )
+        body = f"data: {error}\n\ndata: {content}\n\ndata: [DONE]\n\n".encode("utf-8")
+
+        assert _generate(_provider(lambda r: httpx.Response(200, content=body))) == {"a": 1}
+
+    def test_an_error_event_without_done_keeps_its_existing_behavior(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # No [DONE], no content: the error is recorded and the stream is
+        # still reported as incomplete, exactly as before this patch.
+        body = self._error_body({"code": "json_validate_failed"}, done=False)
+
+        with caplog.at_level("DEBUG"):
+            with pytest.raises(InvalidProviderOutputError):
+                _generate(_provider(lambda r: httpx.Response(200, content=body)))
+
+        assert "saw_done=False" in caplog.text
+        assert "stream_error_code=json_validate_failed" in caplog.text
+

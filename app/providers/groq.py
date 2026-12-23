@@ -73,6 +73,32 @@ DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 #: on the generation layer.
 _BUDGET_FINISH_REASONS = frozenset({"length"})
 
+#: Longest provider-controlled string kept for a diagnostic. Error codes and
+#: request ids are short; anything longer is a payload, not an identifier.
+_DIAGNOSTIC_MAX_CHARS = 64
+
+#: Stand-in for a diagnostic that was absent, empty, or entirely unsafe. It
+#: is used for every such case so a missing value never renders as "None".
+_DIAGNOSTIC_MISSING = "none"
+
+
+def _diagnostic_value(value: Any) -> str:
+    """Reduce a provider-controlled value to a short, log-safe token.
+
+    Error metadata arrives from outside the process, so it is never
+    interpolated verbatim: newlines could forge extra log records, and a
+    long string could flood them. Control characters are replaced, the
+    result is bounded, and anything that is not printable ASCII after that
+    is dropped rather than escaped.
+    """
+
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return _DIAGNOSTIC_MISSING
+    text = " ".join(str(value).split())
+    text = "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in text)
+    text = text[:_DIAGNOSTIC_MAX_CHARS]
+    return text or _DIAGNOSTIC_MISSING
+
 #: The response format sent on every call.
 #:
 #: ``json_object`` is used rather than strict JSON Schema mode. The
@@ -372,6 +398,13 @@ class GroqProvider:
         # error inside an HTTP 200 response.
         reasoning_seen = False
         stream_error_code: Optional[str] = None
+        # Kept separate from the code above: the two are different fields
+        # upstream, and the log alone must say which one it saw. The
+        # message itself is never retained - only whether one was sent.
+        stream_error_type: Optional[str] = None
+        stream_error_param: Optional[str] = None
+        stream_error_message_present = False
+        provider_request_id: Optional[str] = None
 
         try:
             with self._client.stream(
@@ -407,6 +440,13 @@ class GroqProvider:
                     raise ProviderUnavailableError(
                         "The GroqCloud API returned an error."
                     )
+
+                # Only this header is read, and only for diagnostics: it
+                # identifies the upstream request without carrying any of
+                # its content. Everything else is left untouched.
+                provider_request_id = _diagnostic_value(
+                    response.headers.get("x-request-id")
+                )
 
                 for line in response.iter_lines():
                     # The cancellation checkpoint. It runs once per streamed
@@ -447,6 +487,14 @@ class GroqProvider:
                         kind = upstream_error.get("type")
                         stream_error_code = str(
                             code if code is not None else (kind or "unknown")
+                        )
+                        # Recorded separately and never verbatim: the
+                        # message is reduced to its presence, and param is
+                        # bounded like the rest.
+                        stream_error_type = upstream_error.get("type")
+                        stream_error_param = upstream_error.get("param")
+                        stream_error_message_present = bool(
+                            upstream_error.get("message")
                         )
                         continue
 
@@ -519,11 +567,17 @@ class GroqProvider:
             # boolean, and a bounded count.
             logger.warning(
                 "groq_stream_incomplete finish_reason=%s saw_done=%s "
-                "reasoning_seen=%s stream_error_code=%s",
+                "reasoning_seen=%s stream_error_code=%s stream_error_type=%s "
+                "stream_error_param=%s stream_error_message_present=%s "
+                "provider_request_id=%s",
                 finish_reason or "unknown",
                 saw_done,
                 reasoning_seen,
-                stream_error_code or "none",
+                _diagnostic_value(stream_error_code),
+                _diagnostic_value(stream_error_type),
+                _diagnostic_value(stream_error_param),
+                stream_error_message_present,
+                _diagnostic_value(provider_request_id),
             )
             raise InvalidProviderOutputError(
                 "The GroqCloud API returned an unreadable response."
