@@ -135,7 +135,15 @@ logger = logging.getLogger(__name__)
 #:
 #: ``v3.3`` — the fixed word-count target and the 1,200-word ceiling were
 #: removed from the prompt. Length now follows the source.
-PROMPT_VERSION = "v3.3"
+#:
+#: ``v3.4`` — the prompt rules were consolidated. The separate length rule
+#: and the anti-padding rule became one rule covering source-appropriate
+#: length and no artificial padding or repetition, and the remaining rules
+#: were renumbered to match. The duplicate natural-language JSON-format
+#: instruction was also removed from the system prompt: the provider
+#: enforces the output shape with a strict JSON Schema, and the single
+#: instruction now lives in the closing section of the user prompt.
+PROMPT_VERSION = "v3.4"
 
 #: The finish reasons that mean "the provider stopped because it ran out
 #: of output budget", not because it had finished.

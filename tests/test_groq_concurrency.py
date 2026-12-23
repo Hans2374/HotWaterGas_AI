@@ -26,18 +26,17 @@ MODEL_ID = "test/model-a"
 
 
 def _ok_body(payload: Dict[str, Any]) -> bytes:
-    line = json.dumps(
+    return json.dumps(
         {
             "choices": [
                 {
                     "index": 0,
-                    "delta": {"content": json.dumps(payload)},
+                    "message": {"role": "assistant", "content": json.dumps(payload)},
                     "finish_reason": "stop",
                 }
             ]
         }
-    )
-    return f"data: {line}\n\ndata: [DONE]\n\n".encode("utf-8")
+    ).encode("utf-8")
 
 
 def _provider(
