@@ -11,34 +11,41 @@ The service exposes three internal routes and two operational endpoints:
 | `GET /health` | Liveness check. |
 | `GET /ready` | Readiness check. |
 | `POST /internal/descriptions/generate` | English Steam description -> Vietnamese translation. |
+| `POST /internal/descriptions/generate-v3` | Backward-compatible alias of the canonical route (hidden from OpenAPI). |
 | `POST /internal/steam/search` | Steam Store Search. |
 
-Every generation route is served by the **local, free Ollama provider**.
-The legacy Gemini-backed pipeline and the structured-draft pipeline have
+In **production**, generation is served by **GroqCloud** using strict JSON Schema
+Structured Outputs over `openai/gpt-oss-120b` (configured via `GROQ_MODEL_ID`).
+For **local development**, `LLM_PROVIDER=ollama` is supported and uses a local
+Ollama server. There is **no automatic fallback** between providers: if the
+configured provider is unavailable, the call fails with a controlled domain
+error. The legacy Gemini-backed pipeline and the structured-draft pipeline have
 been removed, along with their routes (including
-`POST /internal/descriptions/generate-v2`): this service contacts no
-hosted or paid LLM backend.
+`POST /internal/descriptions/generate-v2`).
 
-`POST /internal/descriptions/generate-v3` is still accepted as a
-temporary, backward-compatible alias of the canonical route. It is
-hidden from the OpenAPI schema; new clients should use the canonical
-path.
+The current cross-project architecture is:
 
-The intended future architecture is:
-
+```text
+React/Vite Frontend
+        |
+        v
+ASP.NET Core Backend
+        |
+        v
+FastAPI AI Service (this service)
+        |
+        +------> GroqCloud (production LLM)
+        |
+        +------> Steam retrieval
 ```
-React Admin UI  ->  ASP.NET Core 8 API  ->  Python FastAPI (this service)  ->  local Ollama
-                                                                    +->  public Steam metadata (optional)
-```
 
-ASP.NET Core remains the source of truth for authentication, authorization,
-product data, and persistence. Python handles AI-specific logic only.
+The browser only ever calls the ASP.NET Core backend; the backend authenticates
+to this service with the internal service token. ASP.NET Core remains the source
+of truth for authentication, authorization, product data, and persistence.
+Python handles AI-specific logic only.
 
-> **Naming note.** The implementation is consolidated under neutral names.
-> `SCHEMA_VERSION` stays `"3"` and the prompt version stays `"v3.1"` on
-> the wire, so the response payload is unchanged. The legacy
-> `POST /internal/descriptions/generate-v3` path is a temporary alias of
-> the canonical route and is hidden from the OpenAPI schema.
+> **Version note.** `SCHEMA_VERSION` stays `"3"` and `PROMPT_VERSION` is
+> `"v3.4"` on the wire, so the response payload contract is unchanged.
 
 ---
 
@@ -50,8 +57,10 @@ product data, and persistence. Python handles AI-specific logic only.
 * `pip` 25.x or newer.
 * No global packages are required; everything installs into a project-local
   virtual environment.
-* **Ollama** for the local provider. It is free and offline
-  — no paid API is called during development or in the test suite.
+* **For local Ollama development only:** Ollama. It is free and offline — no
+  hosted LLM API is called during development or in the offline test suite.
+  **Production uses GroqCloud** and requires an API key and external inference
+  quota.
 
 > Do **not** install FastAPI or Pydantic globally. Use a virtual environment
 > as shown below.
@@ -83,10 +92,10 @@ To leave the virtual environment when you are done:
 deactivate
 ```
 
-### Ollama
+### Local development (`LLM_PROVIDER=ollama`)
 
-The generation endpoints use a local Ollama server. Install it once, then pull the
-model:
+The local-generation endpoints can use a local Ollama server. Install it once,
+then pull the configured model (default `qwen3:8b`):
 
 ```powershell
 ollama --version          # expect 0.40.x or newer
@@ -116,7 +125,7 @@ and (optionally) a local `.env` file. See `app/config.py` for the full list.
 | `AI_GENERATION_ENABLED` | `false` | **Master switch for description generation.** When `false`, every generation route returns HTTP 503 with `code: generation_disabled`. |
 | `LLM_PROVIDER` | `ollama` | Which backend serves generation. `groq` (hosted GroqCloud) is the production provider; `ollama` (local, free) is the development default. `gemini` is still accepted as a value so an existing deployment's setting stays parseable, but that backend was removed and selecting it fails closed. There is **no automatic fallback** between providers. |
 | `GROQ_API_KEY` | `""` | GroqCloud API key, sent as a bearer token. **Secret** — masked in the settings representation and never logged. Empty by default; when empty and `LLM_PROVIDER=groq`, readiness reports the provider as unconfigured (HTTP 503, `provider_not_configured`) instead of crashing startup. |
-| `GROQ_MODEL_ID` | `""` | GroqCloud model id. Kept in configuration on purpose, never hardcoded in application logic. `openai/gpt-oss-120b` is the recommended initial model. |
+| `GROQ_MODEL_ID` | `""` | GroqCloud model id. Kept in configuration on purpose, never hardcoded in application logic. The production configuration uses `openai/gpt-oss-120b`. |
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | API root. Change only for a proxy or a test. |
 | `GROQ_REQUEST_TIMEOUT_SECONDS` | `120` | Per-request timeout, 1–600 s. |
 | `GROQ_CONNECT_TIMEOUT_SECONDS` | `5` | TCP connect timeout, 1–60 s. |
@@ -131,9 +140,17 @@ and (optionally) a local `.env` file. See `app/config.py` for the full list.
 | `OLLAMA_TAGS_TIMEOUT_SECONDS` | `10` | Timeout for the `/api/tags` model-availability probe, 1–60 s. The result is cached. |
 | `OLLAMA_NUM_PREDICT` | `4096` | Upper bound on generated tokens per call. Sized so a verbose draft can finish rather than being cut off by the budget. |
 | `OLLAMA_TEMPERATURE` | `0.2` | Sampling temperature, 0.0–2.0. Kept low for near-deterministic drafts. |
-| `MAX_DESCRIPTION_WORDS` | `1200` | **Hard ceiling** on the generated description, in whitespace-separated words. Text above it is **rejected, never truncated**. The legacy spelling `V3_MAX_DESCRIPTION_WORDS` is still honoured. |
-| `STEAM_RETRIEVAL_ENABLED` | `false` | Master switch for the optional Steam retrieval behind the translation route. When `false`, the route answers `502 steam_unavailable` rather than reaching out to Steam. |
+| `MAX_SOURCE_BYTES` | `10240` | Upper bound on the English description source shown to the model, applied at whole-block boundaries. `V3_MAX_SOURCE_BYTES` is still honoured. |
+| `MAX_PROVIDER_INPUT_BYTES` | `32768` | Upper bound on the serialised provider input (system + user prompt + schema). HTTP 413 `request_too_large`. `V3_MAX_PROVIDER_INPUT_BYTES` is still honoured. |
+| `MIN_SOURCE_TOKENS` | `350` | Source-sufficiency threshold; selects a warning, never rejects. `V3_MIN_SOURCE_TOKENS` is still honoured. |
+| `STEAM_RETRIEVAL_ENABLED` | `false` | Master switch for Steam retrieval behind the translation route. Production must enable it: the translation route retrieves the English App ID description from Steam and fails with `502 steam_unavailable` when retrieval is off. |
 | `INTERNAL_SERVICE_TOKEN` | `""` | Shared secret that ASP.NET Core will present via the `X-Internal-Token` header. When empty the service fails closed: any `/internal/*` request returns HTTP 500 with `code: internal_token_not_configured`. Token values are restricted to ASCII (RFC 7230). Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. |
+
+There is **no output word-count limit**. Word count is measured and recorded
+only; the length of a translation follows its source, and the effective bounds
+are the source size (`MAX_SOURCE_BYTES`), provider input size
+(`MAX_PROVIDER_INPUT_BYTES`), and the provider's output token budget
+(`GROQ_MAX_TOKENS` in production, `OLLAMA_NUM_PREDICT` for local Ollama).
 
 > The `AI_GENERATION_ENABLED` flag accepts `true`, `false`, `1`, `0`, `yes`,
 > `no`, `on`, `off`, and the empty string (treated as `false`). Unknown
@@ -169,14 +186,14 @@ The launcher sets **process-scoped** variables only. It never writes a
 secret to disk, never puts one on a command line, never prints one, and
 never modifies persistent user- or machine-level environment variables.
 
-The two settings that govern output length are:
+The local launcher adjusts **Ollama development** output length. `MAX_DESCRIPTION_WORDS`
+is no longer a setting; there is no output word-count limit. The relevant knob is:
 
 | Setting | Environment variable | Launcher default | Meaning |
 | --- | --- | --- | --- |
-| Hard description ceiling | `MAX_DESCRIPTION_WORDS` | `1200` | Words above this are **rejected**, never truncated. |
-| Ollama generation budget | `OLLAMA_NUM_PREDICT` | `4096` | Upper bound on tokens generated per call. |
+| Ollama generation budget | `OLLAMA_NUM_PREDICT` | `4096` | Upper bound on tokens generated per local Ollama call. Production uses `GROQ_MAX_TOKENS=8192` instead. |
 
-Both are read at startup, so **the service must be restarted** for a
+That value is read at startup, so **the service must be restarted** for a
 change to take effect.
 
 ### Compile-time bounds (not env-driven)
@@ -186,41 +203,25 @@ the `Settings` object so application code reads a single typed surface:
 
 ### Translation bounds
 
-These bound what the translation endpoint accepts and produces. Some are
-compile-time constants; others are environment-driven settings whose
-**default** is the constant shown here.
+There is **no output word-count limit** (no `min_target_words`, no
+`max_target_words`, no `max_description_words`): a shorter faithful
+translation is not padded and a longer one is not rejected. Length follows the
+source; word count is measured and recorded only. The effective bounds are
+environment-driven settings whose **default** is the constant shown here.
 
-| Bound | Value | Env-driven | Where it is enforced |
+| Bound | Default | Env-driven | Where it is enforced |
 | --- | --- | --- | --- |
-| `min_target_words` | `500` | yes (`MIN_TARGET_WORDS`) | Soft target range. A shorter translation is returned with a warning, never padded. |
-| `max_target_words` | `600` | yes (`MAX_TARGET_WORDS`) | Soft target range. |
-| `max_description_words` | `1200` | yes (`MAX_DESCRIPTION_WORDS`) | Hard ceiling. Text above it is rejected, never truncated. |
+| `groq_max_tokens` | `8192` | yes (`GROQ_MAX_TOKENS`) | Production Groq output budget. Validated production setting; do not lower without strong evidence — the former `4096` setting could cut long descriptions off at the budget and was reported as an incomplete answer. |
+| `ollama_num_predict` | `4096` | yes (`OLLAMA_NUM_PREDICT`) | Local Ollama output budget. |
 | `max_source_bytes` | `10240` | yes (`MAX_SOURCE_BYTES`) | The English source shown to the model. Applied at whole-block boundaries. |
 | `max_provider_input_bytes` | `32768` | yes (`MAX_PROVIDER_INPUT_BYTES`) | Service boundary, before the model is called. HTTP 413 `request_too_large`. |
 | `max_request_bytes` | `8192` | no | Service boundary, before retrieval. HTTP 413 `request_too_large`. |
 | `max_product_name_length` | `200` | no | Request schema. A whitespace-only name is rejected. |
-| `min_source_tokens` | `350` | yes (`MIN_SOURCE_TOKENS`) | The source-sufficiency threshold. It selects the warning, never rejects. |
+| `min_source_tokens` | `350` | yes (`MIN_SOURCE_TOKENS`) | The source-sufficiency threshold. Selects a warning, never rejects. |
 
-Each environment-driven bound also accepts the legacy `V3_*` spelling, so a
-deployment that still exports the old name keeps working. The neutral
-spelling wins when both are present.
-
-> The **request** boundaries (`max_request_bytes`, `max_product_name_length`)
-> are compile-time constants by design: they are part of the request
-> contract, so an operator cannot relax them and silently change what the
-> API accepts.
-
-> `max_description_words` is a **rejection** boundary, not a truncation
-> boundary. A description longer than the ceiling is refused outright; the
-> text is never trimmed to fit. The ceiling sits well above the prompt's
-> soft target of 500–600 words on purpose, so that a draft which
-> overshoots the soft target but finished cleanly is accepted rather than
-> rejected.
-
-Every one of these **rejects**; none of them truncates. A request that is
-refused tells the caller that something was wrong, while a request that is
-trimmed succeeds while quietly shipping a different product than the one
-that was asked about.
+Each environment-driven bound also accepts the legacy `V3_*` spelling where
+one existed, so a deployment that still exports the old name keeps working.
+The neutral spelling wins when both are present.
 
 The two aggregate bounds count UTF-8 **bytes**, not characters and not
 tokens. A character limit would behave differently for Vietnamese than for
@@ -326,13 +327,15 @@ GET http://localhost:8000/ready
   towards the container being marked unhealthy).
 * **Retries** — 3 consecutive failures mark the container unhealthy.
 
-**Why a 20 s timeout.** The readiness endpoint probes the provider's
-`/api/tags` before answering. That probe is bounded by
+**Why a 20 s timeout.** The readiness endpoint probes the configured
+provider's availability check (`/models` for GroqCloud, `/api/tags` for
+Ollama) before answering. For Ollama that probe is bounded by
 `OLLAMA_TAGS_TIMEOUT_SECONDS` (default **10 s**) plus
 `OLLAMA_CONNECT_TIMEOUT_SECONDS` (default **5 s**) — a worst case of
-**15 s**. A timeout shorter than that would let Docker mark a container
-unhealthy while it is merely waiting on a slow provider, so the check
-allows headroom above the worst case.
+**15 s**; for GroqCloud it is bounded by `GROQ_MODELS_TIMEOUT_SECONDS`
+(default **10 s**). A timeout shorter than those worst cases would let Docker
+mark a container unhealthy while it is merely waiting on a slow provider, so
+the check allows headroom.
 
 **What the check measures.** `/ready` returns HTTP 200 when the service
 can serve a request, and HTTP 503 when AI generation is enabled but
@@ -350,9 +353,14 @@ important ones:
 | `APP_ENV` | Runtime environment | `development`, `staging` or `production`. |
 | `AI_GENERATION_ENABLED` | Master switch for AI generation | `true` to enable. |
 | `INTERNAL_SERVICE_TOKEN` | Shared secret presented by the .NET backend via `X-Internal-Token` | **Required** when AI generation is enabled. |
-| `OLLAMA_BASE_URL` | Base URL of the Ollama HTTP API | Must be a loopback or private-network address. |
-| `OLLAMA_MODEL_ID` | Model id requested from Ollama | Must already be pulled on the provider. |
-| `STEAM_RETRIEVAL_ENABLED` | Enables the optional Steam retrieval | Off by default. |
+| `LLM_PROVIDER` | `groq` for production; `ollama` for local development | No automatic fallback between providers. |
+| `GROQ_API_KEY` | GroqCloud bearer credential | **Required** when `LLM_PROVIDER=groq`. Secret; never logged. |
+| `GROQ_MODEL_ID` | GroqCloud model id | Production uses `openai/gpt-oss-120b`. |
+| `GROQ_MAX_TOKENS` | Groq output token budget | Validated production value: `8192`. |
+| `GROQ_MAX_CONCURRENCY` | Per-process concurrent Groq generations | `2`; excess calls get HTTP 429. |
+| `STEAM_RETRIEVAL_ENABLED` | Enables Steam retrieval behind the translation route | **Required** for production generation (off by default). |
+| `OLLAMA_BASE_URL` | Base URL of the Ollama HTTP API (local development) | Must be a loopback or private-network address. |
+| `OLLAMA_MODEL_ID` | Model id requested from Ollama (local development) | Must already be pulled on the provider. |
 
 See [Configuration](#configuration) for the full list.
 
@@ -386,18 +394,32 @@ loop by an orchestrator.
 
 ### External provider requirements
 
-The container does **not** include an inference model. Ollama runs as a
-**separate** service, on the Docker host or on another machine on the same
-private network. Before starting the container:
+The container does **not** include an inference model.
+
+**Production (`LLM_PROVIDER=groq`, `GROQ_BASE_URL` default
+`https://api.groq.com/openai/v1`):**
+
+1. `GROQ_API_KEY` must be configured (the key is a secret and is never logged).
+2. `GROQ_MODEL_ID` must name a model currently offered on the GroqCloud account
+   (production uses `openai/gpt-oss-120b`). Model retirement or removal is
+   detected by the readiness `/models` probe (`provider_model_not_found`).
+3. `STEAM_RETRIEVAL_ENABLED=true` must be set so the generation route has an
+   English source.
+4. `INTERNAL_SERVICE_TOKEN` must match the token the .NET backend presents.
+
+If GroqCloud is unreachable, `GET /ready` returns HTTP 503 and the container
+is reported as unhealthy.
+
+**Local development (`LLM_PROVIDER=ollama`):** Ollama runs as a **separate**
+service, on the Docker host or on another machine on the same private network.
+Before starting the container:
 
 1. Ollama must be running and reachable at `OLLAMA_BASE_URL`.
 2. The model named by `OLLAMA_MODEL_ID` must already be present on the
    provider (`ollama pull <model-id>`).
-3. `INTERNAL_SERVICE_TOKEN` must match the token the .NET backend
-   presents, or the internal endpoints will reject the request.
+3. `INTERNAL_SERVICE_TOKEN` must match the token the .NET backend presents.
 
-If Ollama is unreachable, `GET /ready` returns HTTP 503 and the container
-is reported as unhealthy — the container will not generate anything.
+If Ollama is unreachable, `GET /ready` returns HTTP 503.
 
 > ⚠️ **Never expose Ollama publicly.** Ollama's HTTP API has **no
 > authentication** and no access control. Bind it to `127.0.0.1` or to a
@@ -500,7 +522,7 @@ exception message).
 | `internal_token` | `INTERNAL_SERVICE_TOKEN` is set | the token is empty |
 | `provider_configuration` | the provider is selected and was built | the provider is unsupported or unconfigured |
 | `steam_retrieval_configuration` | Steam retrieval is enabled and built | Steam is disabled — the translation path would have no English source |
-| `provider_availability` | the provider's cached `/api/tags` preflight | the provider is unreachable, timed out, or the model is missing |
+| `provider_availability` | the provider's cached availability preflight (`/models` for GroqCloud, `/api/tags` for Ollama) | the provider is unreachable, timed out, or the model is missing |
 
 **Codes**
 
@@ -516,15 +538,16 @@ exception message).
 | `provider_timeout` | The provider did not answer the availability probe in time. |
 | `provider_probe_unavailable` | The provider exposes no preflight; the check was skipped. |
 
-The probe is the provider's own **cached** `/api/tags` check — the same
+The probe is the provider's own **cached** availability preflight — the same
 mechanism the generation path uses to detect a missing model — so repeated
 readiness checks do not multiply the round-trips.
 
 ### `POST /internal/descriptions/generate` — English → Vietnamese translation
 
 Translates the **English** Steam store description of an asserted App ID into
-Vietnamese prose, through the local Ollama provider. It is not part of the
-public API and requires the `X-Internal-Token` header.
+Vietnamese prose. In production this uses GroqCloud strict JSON Schema
+Structured Outputs (non-streaming); local development may use Ollama.
+It is not part of the public API and requires the `X-Internal-Token` header.
 
 The request carries a product name and an App ID:
 
@@ -577,20 +600,22 @@ branch on `code`, never on the message.
 | Code | Meaning |
 | --- | --- |
 | `source_truncated` | The source was cut at a whole-block boundary to fit the source budget. |
-| `source_insufficient` | The selected source carried too little material to support the target length. |
-| `translation_below_target` | The translation came out below the soft target range. It is faithful and unpadded. |
-| `description_over_ceiling` | The translation exceeded the hard ceiling and the call failed. |
+| `source_insufficient` | The selected source carried too little material relative to the deprecated soft target range. |
 | `source_block_dropped` | At least one source block did not fit inside the source budget. |
+
+`translation_below_target` and `description_over_ceiling` are deprecated and
+no longer emitted.
 
 There is deliberately **no** `source_missing` code: the no-description path is
 a controlled HTTP error, not a successful response, so a warning code for it
 could never appear in a delivered body.
 
-**Optional Steam retrieval**
+**Steam retrieval**
 
-The retrieval only happens when `STEAM_RETRIEVAL_ENABLED=true` (the default is
-`false`, so the service never reaches out to Steam unless an operator opts
-in). The switch affects the translation route only.
+The translation route retrieves the English description from Steam when
+`STEAM_RETRIEVAL_ENABLED=true`. The default is `false`, so the service never
+reaches out to Steam unless an operator opts in — but **production generation
+requires it** (otherwise the route fails with `502 steam_unavailable`).
 
 When the retrieved title does not match the supplied product name, the call
 fails with **HTTP 409** (`steam_identity_mismatch`): the retrieved facts
@@ -609,43 +634,40 @@ failing.
 | 499 | `generation_cancelled` | The caller went away before the generation completed. See **Request cancellation** below. |
 | 500 | `service_not_initialised` | The lifespan handler could not initialise the service. |
 | 500 | `internal_token_not_configured` | The server has no internal token configured. |
-| 502 | `provider_model_not_found` | The configured local model is not installed in Ollama. |
-| 502 | `provider_unavailable` | Ollama is unreachable, timed out, or returned an error. |
-| 502 | `invalid_provider_output` | Ollama returned malformed JSON or a payload that violates the schema. |
+| 502 | `provider_model_not_found` | The configured model is not available on the selected provider (GroqCloud `/models` or Ollama). |
+| 502 | `provider_unavailable` | The selected provider is unreachable, returned an error status, or returned a non-retryable error. |
+| 502 | `invalid_provider_output` | The provider returned a malformed envelope, a refusal, invalid JSON, or a payload that violates the schema. |
 | 502 | `steam_unavailable` | Steam could not be reached, or published no translatable description. |
 | 503 | `generation_disabled` | `AI_GENERATION_ENABLED` is `false`. |
 | 503 | `provider_not_configured` | The selected provider is not configured for structured generation. |
-| 504 | `provider_timeout` | Ollama did not respond before the configured timeout. |
+| 504 | `provider_timeout` | The provider did not respond before the configured timeout. |
 
-> **No automatic regeneration.** The service calls the model exactly once per
-> request. A translation that comes out short is reported with a warning and
-> returned as-is; it is never padded, and it is never regenerated.
+> **No automatic regeneration.** The service performs at most one bounded
+> retry for transient provider failures (see **Provider-level retries** below).
+> A short translation is returned as-is without padding; the deprecated
+> `translation_below_target` warning is no longer emitted.
 
 #### Request cancellation
 
-The translation route is cancellable. If the caller closes the connection
-before the generation finishes, the service stops the upstream generation
-instead of running it to completion for nobody.
+The translation route checks the caller's disconnect signal at the boundaries
+the service controls: before Steam retrieval, before the provider call, and
+after the provider returns.
 
-**Why the upstream request is streamed**
+**Transport granularity by provider**
 
-The provider calls Ollama with `"stream": true` and consumes the response as
-NDJSON. This is deliberate, and it is what makes a cancellation possible at
-all.
+* **GroqCloud (production):** the request is **non-streaming**
+  (`"stream": false`) with `response_format.type = "json_schema"` and
+  `strict: true`. The whole answer arrives in one HTTP response, so an
+  in-flight inference cannot be aborted mid-generation; cancellation is
+  observed before the request and after the response. Strict JSON Schema and
+  the application's Pydantic validation guarantee the **shape** of the
+  payload, not the semantic correctness of the Vietnamese translation.
+* **Ollama (local development):** the request remains streamed
+  (`"stream": true`) so a disconnect can close the connection and abort
+  upstream generation between chunks.
 
-With a non-streaming request the whole answer arrives in one response body.
-The client learns nothing until the model has finished, and there is no point
-at which it can intervene: closing the socket would abort the *download*, not
-the *inference*, and Ollama would keep generating to its own conclusion. With
-`stream: true` the model emits its output incrementally, so the service can
-observe the cancellation signal *while the model is still working* and close
-the connection at once. Ollama detects the closed connection and stops.
-
-The streamed form is invisible to API consumers. The service accumulates the
-message deltas and presents them to the parser in the same envelope shape the
-non-streaming form returned, so the extraction path, the fence stripping and
-the diagnostics are unchanged — and the **response payload and status codes
-are identical either way**.
+Both providers present the same response envelope to the parser, so the
+response payload and status codes are identical either way.
 
 **How the disconnection is detected**
 
@@ -675,8 +697,8 @@ The signal is checked at every boundary the service controls:
 | --- | --- |
 | Before the Steam retrieval | A cancelled request never starts a network call to Steam. |
 | Before the provider call | A cancelled request never starts a generation. |
-| Between every streamed chunk | The abort lands within one chunk of the signal, while the model is still generating. Leaving the response block closes the socket, and Ollama stops. |
-| After the provider returns | A cancellation that landed mid-generation still produces no result. |
+| Between every streamed chunk (Ollama only) | The abort lands within one chunk of the signal while the model is still generating. GroqCloud is non-streaming, so no mid-generation checkpoint exists. |
+| After the provider returns | A cancellation that landed while the request was in flight still produces no result. |
 
 **What the caller sees — HTTP 499**
 
@@ -729,9 +751,10 @@ exception text is never echoed to the caller.
 * A rising count of cancellations usually means a **client-side timeout** on
   the caller, not a provider problem. It is a distinct signal from `502` /
   `504` and should not be read as an outage.
-* Because the upstream generation is aborted, a cancellation also **frees the
+* When Ollama is used locally, aborting the upstream generation **frees the
   local Ollama server** instead of leaving it to finish a generation whose
-  result is discarded.
+  result is discarded. GroqCloud is non-streaming, so an already-sent
+  in-flight request is not aborted mid-generation.
 
 ### `POST /internal/steam/search` — Steam Store Search
 
@@ -874,14 +897,13 @@ Invoke-RestMethod `
 * `description.verification.status` is `unverified`. The service
   translates; it never claims the translation was checked.
 * `description.word_count` is the server's own count of the text it
-  shipped, and `within_target_range` says whether it sits inside the
-  soft target range.
+  shipped; `within_target_range` is a deprecated informational field
+  against the former soft target range and is not enforced.
 * `description_source` is present, and it describes the **source**:
   `primary_field`, `block_count`, `source_bytes` and `source_sufficient`
   are properties of the English text, not of the translation.
-* `warnings` is present. A short translation produces a
-  `translation_below_target` warning; the text is returned as-is and is
-  never padded.
+* `warnings` is present. `translation_below_target` and
+  `description_over_ceiling` are deprecated and no longer emitted.
 * `system_requirements.minimum` and `.recommended` are independent, and
   only the **PC** tier is mapped: Steam's macOS and Linux requirements
   are never read.
@@ -902,64 +924,104 @@ Invoke-RestMethod `
 
 ## Cost, quotas, and rate limits
 
-The service applies conservative input and output bounds appropriate for
-short product descriptions. The current defaults are:
+The service applies conservative input and output bounds as **application-level
+safety nets, not billing limits**:
 
-* Max words per description: **1200** (hard ceiling; a longer one is
-  rejected, never truncated).
-* Max tokens per Ollama call: **4096**.
-* Per-request timeout: **120 seconds** (local Ollama).
-* Max request payload: **8 192 bytes**.
-* Max provider input: **32 768 bytes**.
+* No output word-count ceiling; translation length follows the source.
+* Groq output budget: `GROQ_MAX_TOKENS=8192` (validated production setting).
+  The former `4096` setting could end a long Vietnamese description at the
+  output budget, which the service rejects as an incomplete answer; **do not
+  lower 8192 without strong evidence**.
+* Local Ollama output budget: `OLLAMA_NUM_PREDICT=4096` (development only).
+* Groq per-request timeout: `120` seconds; Groq availability probe: `10` seconds.
+* Max request payload: **8 192 bytes**. Max provider input: **32 768 bytes**.
 
-These are application-level safety nets. **They are not a billing limit.**
-The generation path is served by a **local** Ollama model, so it incurs
-no per-token cost and calls no external or paid API. The local provider
-maps every upstream status of 400 or above to a `502 provider_unavailable`,
-so an upstream rate limit surfaces as a 502 and never as a 429.
+In **production**, generation calls **GroqCloud**, an external hosted LLM:
+usage is subject to the account's plan, quotas, and rate limits, and strict
+JSON Schema validation guarantees format, not translation quality. In **local
+development**, `LLM_PROVIDER=ollama` calls a local model and incurs no
+per-token provider cost. There is no automatic fallback between providers.
+
+### Provider-level retries (inside this service)
+
+The Groq adapter uses at most **two total attempts** (one initial call plus
+at most one retry) with a fixed **0.5-second backoff** between attempts:
+
+* **Retried:** HTTPX transport errors and timeouts, HTTP 408, HTTP 429, and
+  every HTTP 5xx response.
+* **Not retried:** HTTP 400 (including `json_validate_failed`), 401/403, 404,
+  malformed envelopes, refusals, invalid JSON, Pydantic schema violations,
+  `finish_reason=length`, and cancellations.
+* The bounded concurrency semaphore is acquired **once** around the whole
+  retry operation, never re-acquired per attempt.
 
 ### HTTP 429 has two meanings
 
-The GroqCloud provider is the one exception to the paragraph above: it can
-answer HTTP 429 with `code: rate_limited`. That single status covers two
-different situations, and they are not distinguished on the wire:
+HTTP 429 with `code: rate_limited` covers two different situations, not
+distinguished on the wire:
 
 * **Groq is throttling the account** — too many requests or tokens for the
-  plan. Waiting helps.
+  current plan. Waiting helps, and the provider-level retry may recover from
+  a transient 429.
 * **This process has no concurrency capacity** — `GROQ_MAX_CONCURRENCY`
-  (default 2) generations are already in flight, so the new request is
+  (default `2`) generations are already in flight, so the new request is
   refused immediately rather than queued. Here a 429 means *this instance
-  is busy*, not that the account was rate-limited, and an immediate retry
-  will keep failing until one of the in-flight generations finishes.
+  is busy*, not that the account was throttled, and it is **not retried**.
 
-Both are deliberately the same response, so a client can keep treating 429
-as "retry shortly" without knowing which happened. The distinction is
-recorded in the service log (`groq_rate_limited` versus
+The distinction is recorded in the service log (`groq_rate_limited` versus
 `groq_concurrency_limit_reached`). The limit is per process and in memory:
 it is not shared between instances.
 
+### Backend generation-job retries (separate layer)
+
+The ASP.NET Core backend has its **own** job retry policy, independent of the
+provider-level retries described above. Its worker retries failures classified
+as transient (up to **3 total attempts** by default, with exponential backoff
+starting at 5 s and capped at 60 s) and does not retry permanent failures.
+The two layers are independent and their delays can add up: a single admin
+generation may take substantially longer than one provider timeout in a
+worst-case failure sequence. See `HotWaterGas_BE/README.md` for details.
+
+## Free-tier and operational considerations
+
+The labels below separate what is **verified in this repository** from
+**expected platform behavior** and items requiring **dashboard/documentation
+confirmation**. No exact provider quotas or sleep durations are asserted here.
+
+| Topic | Classification | Notes |
+| --- | --- | --- |
+| Strict JSON Schema, `stream: false`, `GROQ_MAX_TOKENS=8192`, 120 s timeout, `GROQ_MAX_CONCURRENCY=2`, 2-attempt retry, 0.5 s backoff | Verified in repository | See `app/providers/groq.py`, `app/providers/groq_schema.py`, `app/config.py`. |
+| Two distinct 429 causes, logged separately | Verified in repository | Account throttle vs local semaphore capacity. |
+| Steam retrieval is required for production generation; source capped at `MAX_SOURCE_BYTES=10240` | Verified in repository | Steam 5xx/rate limits surface as `steam_unavailable` / `steam_rate_limited`. |
+| Free hosting plan sleep / cold-start delays, reduced CPU/memory, no persistent local filesystem | Expected platform behavior; **confirm plan in dashboard** | Two Render services (BE and AI) sit on the admin generation path; the first request after idle may be slow or fail transiently. |
+| Groq account RPM/RPD/TPM quotas, model retirement or changes | Requires dashboard / official docs confirmation | Keep `GROQ_MODEL_ID` aligned with the current account catalogue; `/ready` probes `/models` and reports `provider_model_not_found` when missing. |
+| Vercel, NeonDB, MailerSend, PayOS, Cloudinary free-plan limits | Requires dashboard / official docs confirmation | Not established by this repository; see `HotWaterGas_BE/README.md` and `HotWaterGas_FE/README.md`. |
+
+**Monitoring signals worth watching:** `groq_rate_limited`,
+`groq_concurrency_limit_reached`, `groq_response_error` (with bounded
+`stream_error_code` and `provider_request_id`), `provider_output_incomplete`,
+`provider_timeout`, `steam_unavailable`, and the BE job worker's transient
+failure retry logs. No API key, prompt, or generated description is logged.
+
 ## What is intentionally NOT implemented yet
 
-* No integration with the React frontend or the ASP.NET Core backend for the
-  translation route.
 * No **name-based disambiguation** of a Steam App ID. When the retrieved
   title does not match the requested product, the call fails with HTTP 409
   rather than searching for the right app; explicit disambiguation is a
   separate design task.
-* No **second LLM verifier** and no semantic verification. The translation
-  path never marks a translation `verified`: a translation that completed
-  is not a fact that was checked.
-* No **correction retries**. The service never regenerates: one provider
-  call per request.
+* No **second LLM verifier** and no semantic verification. Strict structured
+  output guarantees JSON shape only; the translation path never marks a
+  translation `verified`.
+* No **correction retries** or regeneration loops. The service does not
+  regenerate to improve a completed translation; the backend's separate job
+  retry policy handles transient upstream failures.
 * No multi-agent systems, no RAG, no vector databases.
-* No automatic saving or publishing of generated descriptions.
-* No regeneration loops. One provider call per request.
-* No Docker image (will be added when the deployment host is chosen).
-* No CI workflow (will be added when one is selected).
-* No production deployment configuration.
+* No automatic saving or publishing of generated descriptions; the admin
+  explicitly applies and saves the draft.
 
-These are deliberate omissions and will be addressed in later phases per the
-project feature checklist.
+Docker packaging exists (see `Dockerfile` and the Docker section above) and
+local automated tests exist under `tests/`. No CI workflow is committed in this
+repository.
 
 ---
 
@@ -983,7 +1045,9 @@ HotWaterGas_AI/
 │   ├── providers/
 │   │   ├── __init__.py           # provider factory (LLM_PROVIDER selection)
 │   │   ├── base.py               # StructuredProvider protocol
-│   │   └── ollama.py             # local Ollama wrapper, structured output
+│   │   ├── groq.py               # GroqCloud Chat Completions provider (production)
+│   │   ├── groq_schema.py        # Pydantic -> Groq strict JSON Schema converter
+│   │   └── ollama.py             # local Ollama wrapper (development)
 │   ├── retrieval/
 │   │   ├── __init__.py
 │   │   ├── steam.py              # Steam appdetails HTTP boundary (optional)
